@@ -53,7 +53,8 @@ function loadPrices(): Record<string, { in?: number; out?: number; input?: numbe
 }
 
 export const CFG = {
-  brand: "vimpel",
+  // display name shown in the splash and UI; internal ids (data dirs, env vars, service) stay "vimpel"
+  brand: "wtav",
   username: typeof PCCHAT.username === "string" ? PCCHAT.username : "",
   version: typeof PCCHAT.version === "string" ? PCCHAT.version : "",
   prices: loadPrices(),
@@ -199,4 +200,3 @@ export function ocAgo(ms: number): string {
   const h = Math.round(m / 60);
   return h < 48 ? h + "h" : Math.round(h / 24) + "d";
 }
-

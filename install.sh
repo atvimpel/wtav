@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# vimpel installer
+# wtav installer (vimpel under the hood)
 #
 #   ./install.sh               install for the current user
 #   ./install.sh --uninstall   remove the app (keeps your data unless --purge)
 #   ./install.sh --purge       uninstall and delete your data too
 #   ./install.sh --prefix DIR  install somewhere other than ~/.local/share/vimpel
 #
-#   vimpel                              open the terminal UI
-#   vimpel --prompt "hi" --model alpha  one-shot reply, no UI (backend/cli.py)
-#   vimpel server {start|stop|restart|status|logs}
+#   wtav                                open the terminal UI
+#   wtav --prompt "hi" --model alpha    one-shot reply, no UI (backend/cli.py)
+#   wtav server {start|stop|restart|status|logs}
+#   vimpel                              same as wtav
 #
 # Installs:
 #   DIR/backend     the Python chat server (from ./backend)
@@ -16,6 +17,7 @@
 #   DIR/src         the terminal UI source (from ./src)
 #   DIR/venv        a Python virtualenv with the server's requirements
 #   ~/.local/bin/vimpel   launcher
+#   ~/.local/bin/wtav     shortcut to the same launcher
 #   ~/.config/systemd/user/vimpel.service   keeps the server running in the background
 #                (skipped when no systemd user session is available)
 set -euo pipefail
@@ -24,6 +26,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local/share/vimpel"
 BIN_DIR="${HOME}/.local/bin"
 LAUNCHER="${BIN_DIR}/vimpel"
+SHORTCUT="${BIN_DIR}/wtav"
 DATA_DIR="${HOME}/.local/state/vimpel"
 UNIT_DIR="${HOME}/.config/systemd/user"
 UNIT_NAME="vimpel.service"
@@ -37,7 +40,7 @@ while [ $# -gt 0 ]; do
     --uninstall) MODE="uninstall" ;;
     --purge)     MODE="uninstall"; PURGE=1 ;;
     --prefix)    shift; PREFIX="$1" ;;
-    -h|--help)   sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -64,14 +67,14 @@ remove_service() {
 
 install_service() {
   if ! have_user_systemd; then
-    warn "no systemd user session found; the server will only run while vimpel is open."
+    warn "no systemd user session found; the server will only run while wtav is open."
     return 0
   fi
   say "installing systemd service"
   mkdir -p "$UNIT_DIR"
   cat >"$UNIT" <<EOF
 [Unit]
-Description=Vimpel chat server
+Description=wtav chat server (vimpel)
 After=network.target
 
 [Service]
@@ -100,6 +103,10 @@ uninstall() {
   fi
   rm -rf "${PREFIX}"
   rm -f "${LAUNCHER}"
+  # only remove the shortcut if it's ours (points at our launcher)
+  if [ -L "${SHORTCUT}" ] && [ "$(readlink "${SHORTCUT}")" = "${LAUNCHER}" ]; then
+    rm -f "${SHORTCUT}"
+  fi
   say "uninstalled"
 }
 
@@ -152,11 +159,11 @@ json.dump(d, open(f,'w'), indent=2)
   say "creating launcher at ${LAUNCHER}"
   cat >"${LAUNCHER}" <<'LAUNCH'
 #!/usr/bin/env bash
-# vimpel launcher
+# wtav launcher (vimpel under the hood)
 
 set -euo pipefail
 
-# where the user ran vimpel from; the TUI and one-shot CLI work in this directory
+# where the user ran wtav from; the TUI and one-shot CLI work in this directory
 START_DIR="$(pwd)"
 PREFIX="${HOME}/.local/share/vimpel"
 DATA_DIR="${HOME}/.local/state/vimpel"
@@ -176,12 +183,12 @@ if [ "${1:-}" = "server" ]; then
   shift
   case "${1:-status}" in
     start|stop|restart|status)
-      has_unit || { echo "no vimpel service is installed; re-run install.sh" >&2; exit 1; }
+      has_unit || { echo "no wtav service is installed; re-run install.sh" >&2; exit 1; }
       exec systemctl --user "$1" "vimpel.service" ;;
     logs)
       exec tail -n 100 -f "${DATA_DIR}/server.log" ;;
     *)
-      echo "usage: vimpel server {start|stop|restart|status|logs}" >&2; exit 2 ;;
+      echo "usage: wtav server {start|stop|restart|status|logs}" >&2; exit 2 ;;
   esac
 fi
 
@@ -216,12 +223,21 @@ LAUNCH
   sed -i "s|^PREFIX=.*|PREFIX=\"${PREFIX}\"|" "${LAUNCHER}"
   chmod +x "${LAUNCHER}"
 
+  say "creating wtav shortcut at ${SHORTCUT}"
+  if [ -e "${SHORTCUT}" ] && [ ! -L "${SHORTCUT}" ]; then
+    warn "${SHORTCUT} already exists and is not a wtav shortcut; leaving it alone. Run wtav with 'vimpel' instead, or remove that file and re-run install.sh."
+  elif [ -L "${SHORTCUT}" ] && [ "$(readlink "${SHORTCUT}")" != "${LAUNCHER}" ]; then
+    warn "${SHORTCUT} points somewhere else ($(readlink "${SHORTCUT}")); leaving it alone."
+  else
+    ln -sfn "${LAUNCHER}" "${SHORTCUT}"
+  fi
+
   install_service
 
   say "installed"
   case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "${BIN_DIR} is not on your PATH. Add: export PATH=\"${BIN_DIR}:\$PATH\"";; esac
-  echo "run it with:  vimpel"
-  echo "server:       vimpel server status"
+  echo "run it with:     wtav"
+  echo "server:          wtav server status"
   echo "remove it with:  $SRC/install.sh --uninstall"
 }
 

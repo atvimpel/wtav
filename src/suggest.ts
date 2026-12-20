@@ -41,6 +41,7 @@ export const SLASH: Suggestion[] = [
   // app
   { label: "help", value: "/help", description: "what i can do, the full list" },
   { label: "exit", value: "/exit", description: "bye for now, vimpel out" },
+  { label: "quit", value: "/quit", description: "bye for now, vimpel out" },
 ];
 
 export function slashSuggest(token: string, start: number): Suggestion[] {

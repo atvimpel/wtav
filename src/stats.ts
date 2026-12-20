@@ -89,18 +89,24 @@ export function renderStats(weeks = 12, now = new Date()): string[] {
     return "░";
   };
 
-  const labels = ["Mon", "   ", "Wed", "   ", "Fri", "   ", "Sun"];
+  const dayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const lines: string[] = [];
-  lines.push(`  last ${weeks} weeks · tokens per day, look at that grid`);
+  // header with week numbers, aligned to 2-char columns
+  const header = Array.from({ length: weeks }, (_, i) => {
+    const w = String(i + 1);
+    // right-align in 2 chars so W1/W10 line up with glyphs
+    return w.padStart(2, " ");
+  }).join(" ");
+  lines.push(`      ${header}`);
   for (let r = 0; r < 7; r++) {
-    let row = `  ${labels[r]} `;
+    let row = `  ${dayNames[r]} `;
     for (let w = 0; w < weeks; w++) {
       const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + w * 7 + r);
       row += glyph(cellVal(d)) + " ";
     }
     lines.push(row.replace(/\s+$/, ""));
   }
-  lines.push(`  less ${"░▒▓█"} more    · none`);
+  lines.push(`  less ${"░▒▓█"} more`);
 
   let prompts = 0, inTok = 0, outTok = 0, active = 0;
   const cutoff = new Date(start.getFullYear(), start.getMonth(), start.getDate());

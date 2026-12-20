@@ -339,7 +339,7 @@ function openPendingAsk(): void {
   tui.requestRender(true);
 }
 
-let effort: EffortLevel = 0;
+let effort: EffortLevel = 2;
 let effortLoaded = false;
 // bolt: how fast replies come. off is the normal pace; on skips visible thinking and keeps
 // answers short; ultra is the fastest, with the shortest answers. Sent with every prompt.
@@ -1329,7 +1329,8 @@ function runCommand(full: string): void {
   const [cmd, ...rest] = full.split(/\s+/);
   const arg = rest.join(" ").trim();
   switch (cmd) {
-    case "/exit": quit(); return;
+    case "/exit":
+    case "/quit": quit(); return;
     case "/shell": runLocalShell(arg); return;
     case "/stats": view.addShell("", renderStats().join("\n"), false, "stats"); return;
     case "/aside":

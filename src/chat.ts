@@ -691,6 +691,8 @@ export class ChatView extends Container {
   private groupFor(): ToolGroup {
     if (!this.openGroup) {
       this.ensureGap("assistant");
+      // if there's already a reply in this turn, add a blank line above the tool group
+      if (this.md) this.addChild(new Text(dim(" " + RAIL.line), 0, 0));
       this.openGroup = new ToolGroup(this);
       this.addChild(this.openGroup);
     }

@@ -1,3 +1,4 @@
+import sys
 """Provider adapters and runtime configuration.
 
 Three backends are supported: any OpenAI-compatible endpoint (OpenAI,
@@ -199,24 +200,78 @@ def _tools():
     if ent is not None and now - ent[0] < _TOOLS_TTL:
         return [dict(t) for t in ent[1]]
     from backend import tools as T
-    val = [_with_call_title(t) for t in T.live_tools(tier=tier) if not t["name"].startswith("nb_")] + [SET_STATUS_TOOL]
+    live = [_sanitize_tool(t) for t in T.live_tools(tier=tier) if not t["name"].startswith("nb_")]
+    val = [_with_call_title(t) for t in live if t is not None] + [SET_STATUS_TOOL]
     cache[tier] = (now, val)
     _TOOLS_CACHE["ts"] = now
     _TOOLS_CACHE["val"] = val
     return [dict(t) for t in val]
 
 
-_CALL_TITLE = {"type": "string", "description": "5 to 13 plain words saying what this call does for the user, e.g. \"Check monitor layout\". Required on every call."}
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _clean_schema(node, depth=0):
+    """Rewrite a JSON schema into the subset strict providers accept.
+
+    Arrays always get an "items" schema, nested objects get "properties", and every
+    "required" entry is unique and names a real property. MCP servers send their own
+    schemas, so this is what stops one odd tool from failing the whole request.
+    """
+    if not isinstance(node, dict):
+        return {"type": "string"}
+    if depth > 8:
+        return {"type": "string"}
+    out = dict(node)
+    if out.get("type") == "array" and not isinstance(out.get("items"), dict):
+        out["items"] = {"type": "string"}
+    elif isinstance(out.get("items"), dict):
+        out["items"] = _clean_schema(out["items"], depth + 1)
+    if isinstance(out.get("properties"), dict):
+        out["properties"] = {k: _clean_schema(v, depth + 1) for k, v in out["properties"].items()}
+    if "required" in out:
+        props = out.get("properties") or {}
+        req = [r for r in (out["required"] if isinstance(out["required"], list) else [])
+               if isinstance(r, str) and r in props]
+        req = list(dict.fromkeys(req))
+        if req:
+            out["required"] = req
+        else:
+            out.pop("required", None)
+    return out
+
+
+def _sanitize_tool(t):
+    """One tool as the provider should see it, or None when its name can't be sent."""
+    name = str(t.get("name", ""))
+    if not _TOOL_NAME.fullmatch(name):
+        print(f"[tools] left out {name[:40]!r}: its name has characters providers reject", file=sys.stderr, flush=True)
+        return None
+    params = t.get("parameters") if isinstance(t.get("parameters"), dict) else {}
+    params = _clean_schema(dict(params, type="object"))
+    params.setdefault("properties", {})
+    return {**t, "name": name, "description": str(t.get("description") or name)[:1024], "parameters": params}
+
+
+_CALL_TITLE = {"type": "string", "description": "5 to 13 plain words saying what this call does for the user, e.g. \"Check monitor layout\". Optional."}
 
 
 def _with_call_title(tool):
-    """Every real tool call carries its own title argument: the label the UI shows for that call."""
+    """Every real tool call carries its own title argument: the label the UI shows for that call.
+
+    A tool that already takes its own "title" (rename_chat) keeps it, and "title" is never listed
+    twice in "required": providers such as Bedrock reject a schema whose required list repeats a name.
+    """
     t = dict(tool)
     params = dict(t.get("parameters") or {"type": "object", "properties": {}})
     props = dict(params.get("properties") or {})
-    props["title"] = _CALL_TITLE
+    required = list(params.get("required") or [])
+    if "title" not in props:
+        # optional: the harness labels each call itself (server.fallback_title), so a missing
+        # title must never reject the call
+        props["title"] = _CALL_TITLE
     params["properties"] = props
-    params["required"] = list(params.get("required") or []) + ["title"]
+    params["required"] = list(dict.fromkeys(required))
     t["parameters"] = params
     return t
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="screenshots/vimpel-banner.png" alt="vimpel" width="600">
+  <img src="screenshots/vimpel-banner.svg" alt="wtav" width="600">
 </p>
 
 <p align="center">

@@ -75,7 +75,7 @@ export function ocGreeterBlock(now?: Date): string {
   const meta = cut < 0 ? "" : text.slice(cut + 3);
   const accent = terminalInk(darkPalette().accent);
   // the greeting is a section on the rail: the brand is the start node, the greeting hangs off it
-  const brand = `${accent(RAIL.nodeNow)} \x1b[1mvim\x1b[3mpel\x1b[23;22m \x1b[38;2;255;154;60m▌\x1b[39m${CFG.version ? ` \x1b[2m${CFG.version}\x1b[22m` : ""}`;
+  const brand = `${accent(RAIL.nodeNow)} \x1b[1m${CFG.brand}\x1b[22m \x1b[38;2;255;154;60m▌\x1b[39m${CFG.version ? ` \x1b[2m${CFG.version}\x1b[22m` : ""}`;
   const greetLine = `\x1b[1m${greet}\x1b[22m`;
   const metaLine = meta ? `\x1b[2m${meta}\x1b[22m` : "";
   const tip = `\x1b[2m${ocSessionTip()}\x1b[22m`;
