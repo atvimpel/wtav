@@ -1,5 +1,6 @@
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { homedir } from "node:os";
 import type { Suggestion } from "./composer.ts";
 
 // every command here is handled in index.ts, and every handled command is here
@@ -19,7 +20,7 @@ export const SLASH: Suggestion[] = [
   { label: "shell", value: "/shell", description: "run a shell command here, show me the output" },
   // model and thinking
   { label: "model", value: "/model", description: "pick who answers next" },
-  { label: "agent", value: "/agent", description: "start a chat with an agent: /agent <name>, /agent new <name>, /agent default <name>" },
+  { label: "agent", value: "/agent", description: "start a chat with an agent: /agent <name>, /agent add <name>, /agent default <name>" },
   { label: "tuning", value: "/tuning", description: "how hard i think, and how fast i go" },
   { label: "thinking", value: "/thinking", description: "show or hide my brain noises" },
   { label: "plan", value: "/plan", description: "the plan, or: next, finish, edit, clear" },
@@ -70,9 +71,13 @@ export function fileSuggest(token: string): Suggestion[] {
     if (name.startsWith(".") && !base.startsWith(".")) continue;
     if (SKIP.has(name) && !(base && lower.startsWith(base))) continue;
     const isDir = e.isDirectory();
+    // insert the path as ~/… (or absolute outside home), with no "@": the @ only starts the search
+    const abs = resolve(process.cwd(), dirPart, name);
+    const home = homedir();
+    const shown = abs === home || abs.startsWith(home + "/") ? "~" + abs.slice(home.length) : abs;
     out.push({
       label: isDir ? name + "/" : name,
-      value: "@" + dirPart + name + (isDir ? "/" : " "),
+      value: shown + (isDir ? "/" : " "),
       description: isDir ? "folder" : "file",
     });
   }

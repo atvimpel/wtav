@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { dim, red, green, yellow, cyan, bold, ocToolFamily } from "./diff.ts";
+import { truncateToWidth } from "@earendil-works/pi-tui";
+import { RAIL, RAIL_CHILD } from "./layout.ts";
 
 export interface ReceiptCall { name: string; t0: number; t1: number | null; failed: boolean; }
 export interface Receipt {
@@ -50,12 +52,11 @@ export function ocTimeline(rec: Receipt, cells: number): { text: string; fams: s
     for (let i = s; i <= e; i++) if (grid[i] !== "fail") grid[i] = fam;
   }
   const seen: string[] = [];
-  const G = CFG.receiptGlyph || "\u25b0";
   let out = "";
   for (const g of grid) {
-    if (!g) { out += dim("·"); continue; }
+    if (!g) { out += dim("─"); continue; }
     if (!seen.includes(g)) seen.push(g);
-    out += (TL_COLORS[g] || dim)(G);
+    out += (TL_COLORS[g] || dim)("━");
   }
   return { text: out, fams: seen };
 }
@@ -109,13 +110,33 @@ export function ocMakeReceipt(run: RunRecord, opts: {
   return rec;
 }
 
-export function ocReceiptLines(rec: Receipt, _width: number, _opts: { sessModel?: string; totalTokens?: number | null } = {}): string[] {
-  const secs = Math.max(0, Math.round(rec.ms / 1000)) + "s";
-  const u = rec.usage;
-  const tok = u && (u.input != null || u.output != null)
-    ? ` (↑${u.input == null ? "?" : ocTokFmt(u.input)} ↓${u.output == null ? "?" : ocTokFmt(u.output)})`
-    : "";
-  return [dim(secs + tok)];
+export function ocReceiptLines(rec: Receipt, width: number, opts: { sessModel?: string; totalTokens?: number | null } = {}): string[] {
+  const bits = [ocDurFine(rec.ms)];
+  if (rec.tools) bits.push(rec.tools + (rec.tools === 1 ? " tool" : " tools"));
+  if (rec.files || rec.add || rec.del) {
+    const fp: string[] = [];
+    if (rec.files) fp.push(rec.files + (rec.files === 1 ? " file" : " files"));
+    if (rec.add || rec.del) fp.push("+" + rec.add + " \u2212" + rec.del);
+    bits.push(fp.join(" "));
+  }
+  const tok = ocReceiptTokens(rec, opts.totalTokens ?? null);
+  if (tok) bits.push(tok);
+  if (rec.failed) bits.push(rec.failed + " failed");
+  const lines = [truncateToWidth(` ${RAIL.last} ${dim(RAIL.node)} ${dim(bits.join(" \u00b7 "))}`, width)];
+  // the timeline bar and its legend hang under the receipt, in the same child column as the thinking text
+  if (CFG.receiptTimeline) {
+    const tl = ocTimeline(rec, Math.max(6, Math.min(40, width - RAIL_CHILD.length - 2)));
+    if (tl) {
+      lines.push(truncateToWidth(RAIL_CHILD + tl.text, width));
+      if (CFG.receiptLegend) lines.push(truncateToWidth(RAIL_CHILD + ocLegend(tl.fams), width));
+    }
+  }
+  return lines;
+}
+
+// the key for the timeline bar: one coloured glyph and its label per tool family seen in the run
+export function ocLegend(fams: string[]): string {
+  return fams.map((f) => (TL_COLORS[f] || dim)("━") + " " + dim(TL_LABELS[f] || f)).join("  ");
 }
 
 export function ocReceiptLine(rec: Receipt, width: number): string {

@@ -35,7 +35,7 @@ let chatBarBusy = false;
 
 const HELP = [
   "**commands:**",
-  "- **/cmd <command>** — run a command in your local shell; the output shows here and the agent doesn't see it",
+  "- **/shell <command>** — run a command in your local shell; the output shows here and the agent doesn't see it",
   "- **/queue** — clear queued messages · Ctrl-Enter sends the oldest into the reply in progress",
   "- **/history** — pick a past prompt to load it into the composer, edit it, and send it as a new message · esc cancels the edit",
   "- **/stats** — prompts and tokens in/out per day as a contribution grid, saved to the data folder's usage.json",
@@ -82,7 +82,7 @@ const chatBarState = {
     const segs: ChatBarSeg[] = [];
     // while a run is going, its state is shown only in the rule above the composer
     if (!chatBarBusy && lastDone && lastDone.bits) segs.push({ p: 0, t: `${lastDone.isError ? "✗" : "✓"} ${lastDone.bits}`, k: lastDone.isError ? "red" : "dim" });
-    if (agent && agent !== DEFAULT_AGENT) segs.push({ p: 2.7, t: `agent ${agent}`, k: "dim" });
+    if (agent && showAgentInBar) segs.push({ p: -1, t: agent, k: "agent" });
     const boltText = boltSegText();
     if (boltText) segs.push({ p: 1.5, t: boltText, k: "bolt" });
     segs.push({ p: 2, t: thinkSegText(), k: "dim" });
@@ -359,6 +359,9 @@ function readDefaultAgent(): string {
 }
 let DEFAULT_AGENT = readDefaultAgent();
 let agent = DEFAULT_AGENT;
+view.setAgent(agent);
+// the agent shows in the composer bar only for a session that is just starting, not one being resumed
+let showAgentInBar = false;
 const AGENT_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 // the three files every .soul folder expects: identity.md, personality.md, user.md
 const STARTER_SOUL: Record<string, string> = {
@@ -393,10 +396,12 @@ function startNewChat(name: string): void {
   if (busy) return view.showToast("wait for the reply to finish before starting a new chat");
   incognito = false;
   agent = name || DEFAULT_AGENT;
+  view.setAgent(agent);
+  showAgentInBar = true;
   sid = newSid(); view.setSessionId(sid);
   view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
   setPlan(null);
-  view.addSystem(ocGreeterBlock());
+  view.addBlock(ocGreeterBlock());
   if (name && name !== DEFAULT_AGENT) view.showToast(`new chat with ${agent}`);
   tui.requestRender();
 }
@@ -620,7 +625,7 @@ view.status.setMode("IDLE");
 view.setSessModel(modelLabel);
 view.setEffort(effortName(effort));
 view.setSessionId(sid);
-view.addSystem(ocGreeterBlock());
+view.addBlock(ocGreeterBlock());
 refreshTitle();
 view.onTitle = (title) => { titleChat = title; refreshTitle(); };
 notifyInit();
@@ -902,6 +907,8 @@ function applyChatSettings(st?: Record<string, unknown>): void {
   if (typeof st.thinking_level === "number") effort = clampEffort(st.thinking_level);
   if (typeof st.bolt === "string" && BOLTS.some((x) => x.id === st.bolt)) bolt = st.bolt as Bolt;
   if (typeof st.agent === "string" && st.agent) agent = st.agent;
+  view.setAgent(agent);
+  showAgentInBar = false;
   if (typeof st.show_thinking === "boolean") view.showThinking = st.show_thinking;
   if (typeof st.expand_tools === "boolean") view.expandTools = st.expand_tools;
   modelLabel = labelForSpec(model);
@@ -1292,11 +1299,11 @@ function runCommand(full: string): void {
   const [cmd, ...rest] = full.split(/\s+/);
   const arg = rest.join(" ").trim();
   switch (cmd) {
-    case "/exit": case "/quit": quit(); return;
-    case "/shell": case "/cmd": runLocalShell(arg); return;
+    case "/exit": quit(); return;
+    case "/shell": runLocalShell(arg); return;
     case "/stats": view.addShell("", renderStats().join("\n"), false, "stats"); return;
-    case "/aside": case "/btw":
-      if (!arg) return view.addSystem("usage: /btw <question>");
+    case "/aside":
+      if (!arg) return view.addSystem("usage: /aside <question>");
       void askAside(arg);
       return;
     case "/again": {
@@ -1315,9 +1322,9 @@ function runCommand(full: string): void {
       view.status.ctxWindow = 0;
       void refreshCtx(sid);
       return;
-    case "/stop": case "/cancel": stopActiveRun(); return;
+    case "/stop": stopActiveRun(); return;
     case "/queue": void queueCommand(arg); return;
-    case "/approvals": case "/permissions": case "/auto": void openPermissions(); return;
+    case "/approvals": void openPermissions(); return;
     case "/plan": {
       const sub = arg.toLowerCase();
       if (!sub) {
@@ -1342,7 +1349,7 @@ function runCommand(full: string): void {
       incognito = true;
       sid = newSid(); incognitoIds.add(sid); view.setSessionId(sid);
       view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
-      view.addSystem(ocGreeterBlock());
+      view.addBlock(ocGreeterBlock());
       view.showToast("incognito chat: not listed or kept in prompt history");
       liveLabel = "";
       attachLive(sid);
@@ -1360,7 +1367,7 @@ function runCommand(full: string): void {
         if (!rest) { view.addSystem(`default agent: ${DEFAULT_AGENT}. Change it with /agent default <name>`); return; }
         const name = rest.toLowerCase();
         if (name !== "default" && !listAgents().includes(name)) {
-          view.addSystem(fail("no such agent", `"${rest}". Make it first with /agent new ${rest}`));
+          view.addSystem(fail("no such agent", `"${rest}". Make it first with /agent add ${rest}`));
           return;
         }
         try {
@@ -1376,8 +1383,8 @@ function runCommand(full: string): void {
         view.addSystem(`default agent is now ${name}. New conversations start with it.`);
         return;
       }
-      if (sub === "new") {
-        if (!rest) { view.addSystem("usage: /agent new <name>"); return; }
+      if (sub === "add") {
+        if (!rest) { view.addSystem("usage: /agent add <name>"); return; }
         const err = createAgent(rest);
         if (err) { view.addSystem(fail("couldn't create agent", err)); return; }
         startNewChat(rest.toLowerCase());
@@ -1385,14 +1392,13 @@ function runCommand(full: string): void {
       }
       const name = sub.toLowerCase();
       if (name !== DEFAULT_AGENT && !listAgents().includes(name)) {
-        view.addSystem(fail("no such agent", `"${sub}". Use /agent to pick one, or /agent new ${sub} to make it`));
+        view.addSystem(fail("no such agent", `"${sub}". Use /agent to pick one, or /agent add ${sub} to make it`));
         return;
       }
       startNewChat(name);
       return;
     }
-    case "/tuning":
-    case "/effort": {
+    case "/tuning": {
       if (!arg) { openEffort(); return; }
       const parsed = parseEffort(arg);
       if (parsed == null) {
@@ -1403,13 +1409,13 @@ function runCommand(full: string): void {
       return;
     }
     case "/thinking": view.toggleThinking(); return;
-    case "/output": case "/tools": view.toggleTools(); return;
+    case "/output": view.toggleTools(); return;
     case "/copy": copyLastCodeBlock(); return;
     case "/copy-reply": copyLastReply(); return;
-    case "/context": case "/ctx": showCtxOverlay(); return;
-    case "/insights": case "/usage": showUsageOverlay(); return;
-    case "/level": case "/tier": if (arg) setTierByName(arg); else openTier(); return;
-    case "/reset-insights": case "/reset-limit": {
+    case "/context": showCtxOverlay(); return;
+    case "/insights": showUsageOverlay(); return;
+    case "/level": if (arg) setTierByName(arg); else openTier(); return;
+    case "/reset-insights": {
       // no argument shows the choices rather than wiping anything
       const scope = arg.toLowerCase();
       const names: Record<string, "5h" | "week" | "session" | "all"> = {

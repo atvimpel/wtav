@@ -1409,9 +1409,36 @@ def handle_ui_append_css(args, d):
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
+def _run_stoppable(fn, stop_event, poll=0.25):
+    """Run fn() in a background thread; return its result, but notice a stop within `poll`
+    seconds instead of waiting for fn's own timeout. web_search and render_page can otherwise
+    run past a minute (chained provider fallbacks, a 25s Playwright goto) with no way to
+    interrupt them — fetch_page already did this; this gives the other two the same escape
+    hatch. The abandoned thread is left to finish on its own; its result is discarded.
+    Raises ToolStopped. Any other exception from fn() is re-raised as-is."""
+    if stop_event is None:
+        return fn()
+    box = {}
+    def _worker():
+        try:
+            box["v"] = fn()
+        except Exception as e:
+            box["exc"] = e
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    while t.is_alive():
+        t.join(timeout=poll)
+        if t.is_alive() and stop_event.is_set():
+            raise ToolStopped("stopped by user")
+    if "exc" in box:
+        raise box["exc"]
+    return box.get("v")
+
+
 @register_handler("web_search")
 def handle_web_search(args, d):
-    hits = S.web_search(args.get("query", ""), int(args.get("count") or 6))
+    stop_event = d.get("stop_event")
+    hits = _run_stoppable(lambda: S.web_search(args.get("query", ""), int(args.get("count") or 6)), stop_event)
     if not hits:
         return "no results"
     sess = _sess(d)
@@ -1462,27 +1489,12 @@ def handle_fetch_page(args, d):
                 doc["note"] = "screenshot requested but playwright render failed; returned fallback text"
                 return doc
         return S.fetch_page(url)
-    if stop_event is not None:
-        box = {}
-        def _fetch_worker():
-            try:
-                box["doc"] = _do_fetch()
-            except Exception as e:
-                box["exc"] = e
-        _t = threading.Thread(target=_fetch_worker, daemon=True)
-        _t.start()
-        while _t.is_alive():
-            _t.join(timeout=0.25)
-            if _t.is_alive() and stop_event.is_set():
-                raise ToolStopped("stopped by user")
-        if "exc" in box:
-            return f"error: fetch_page failed: {box['exc']}"
-        doc = box.get("doc") or {}
-    else:
-        try:
-            doc = _do_fetch()
-        except Exception as e:
-            return f"error: fetch_page failed: {e}"
+    try:
+        doc = _run_stoppable(_do_fetch, stop_event) or {}
+    except ToolStopped:
+        raise
+    except Exception as e:
+        return f"error: fetch_page failed: {e}"
     sess = _sess(d)
     if sess is not None:
         srcs = sess.setdefault("sources", [])
@@ -1518,12 +1530,16 @@ def handle_render_page(args, d):
     if not shot_name.lower().endswith((".jpg", ".jpeg", ".png")):
         shot_name += ".jpg"
     shot_path = os.path.join(ws, shot_name)
+    stop_event = d.get("stop_event")
     try:
-        doc = RN.render_page_playwright(url=url, html=html, width=width, height=height,
-                                       full_page=full_page, wait_ms=wait_ms,
-                                       screenshot_path=shot_path)
+        doc = _run_stoppable(lambda: RN.render_page_playwright(
+            url=url, html=html, width=width, height=height,
+            full_page=full_page, wait_ms=wait_ms, screenshot_path=shot_path), stop_event)
+    except ToolStopped:
+        raise
     except Exception as e:
         return "error: render_page failed: " + str(e)
+    lines = [f"# render: {doc.get('url') or url or '(inline html)'}"]
     if doc.get("errors"):
         lines.append("\nPAGE ERRORS:")
         for e in doc["errors"]:

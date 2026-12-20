@@ -20,6 +20,11 @@ export class RunStatusLine implements Component {
   private tokIn = 0;
   private tokOut = 0;
   private running = false;
+  private agent = "";
+
+  setAgent(name: string) {
+    this.agent = name;
+  }
 
   start(verb = "Thinking") {
     this.startTime = Date.now();
@@ -64,7 +69,8 @@ export class RunStatusLine implements Component {
     const tokensText = this.tokIn || this.tokOut
       ? ` · ${up}${ocTokFmt(this.tokIn)} ${down}${ocTokFmt(this.tokOut)}`
       : "";
-    const line = `${cyan(spinner)} ${this.verb}${ASCII ? "..." : "…"} ${dim(`(${elapsedText}${tokensText} · esc to interrupt)`)}`;
+    const label = this.agent ? `${this.agent} is ${this.verb.toLowerCase()}` : this.verb;
+    const line = `${cyan(spinner)} ${label}${ASCII ? "..." : "…"} ${dim(`(${elapsedText}${tokensText} · esc to interrupt)`)}`;
 
     // no rule: the status is a branch on the continuous rail, with the rail line carried above it
     return [

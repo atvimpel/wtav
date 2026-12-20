@@ -158,11 +158,11 @@ export class Picker implements Overlay {
 
     // vertical compass: the rule runs above and below the window, each row is a stop,
     // and the needle marks the selected one
-    if (n) out.push(dim("│"));
+    if (n) out.push(dim(RAIL.line));
     for (let i = start; i < end; i++) {
       const it = list[i];
       const d = Math.abs(i - sel);
-      const axis = menuTone(d, d === 0 ? "▶─" : "┼─");
+      const axis = menuTone(d, d === 0 ? RAIL.nodeNow + "─" : RAIL.branch);
       const labelText = truncateToWidth(it.label, labelW);
       const label = menuTone(d, labelText);
       const pad = " ".repeat(Math.max(0, labelW - visibleWidth(labelText)));
@@ -170,7 +170,7 @@ export class Picker implements Overlay {
       const desc = it.description ? dim(truncateToWidth(it.description, descW)) : "";
       out.push(truncateToWidth(axis + " " + label + pad + (desc ? "  " + desc : ""), w));
     }
-    if (n) out.push(dim("│"));
+    if (n) out.push(dim(RAIL.line));
 
     out.push(hintLine(["↑↓ move", "enter pick", "esc back out"], w));
     return out;

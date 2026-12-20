@@ -1,5 +1,6 @@
 import type { Component } from "@earendil-works/pi-tui";
 import { CFG, darkPalette, terminalInk } from "./theme.ts";
+import { RAIL } from "./layout.ts";
 
 export interface ChatBarSeg {
   p: number;
@@ -295,7 +296,8 @@ export function chatBarBottomRule(width: number, segs: ChatBarSeg[], right: stri
     else bare = "";
   }
   const dashes = "─".repeat(Math.max(0, width - fixed()));
-  let out = edge(kept.length ? "└─ " : "└");
+  const corner = RAIL.last.slice(0, 1);
+  let out = edge(kept.length ? RAIL.last + " " : corner);
   kept.forEach((x, i) => {
     if (i) out += edge(" · ");
     out += renderSeg(x);

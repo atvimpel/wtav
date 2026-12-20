@@ -509,6 +509,8 @@ export class EffortBoltPanel implements Overlay {
     const narrow = width < NARROW_W;
     const out: string[] = [];
     const effortOn = this.focus === "effort";
+    out.push(truncateToWidth(` ${RAIL.start} ${bold(cyan("tuning"))}`, width));
+    out.push(truncateToWidth(` ${RAIL.line}`, width));
     out.push(truncateToWidth(` ${RAIL.start} ${this.heading("thinking", effortOn)}`, width));
     out.push(...this.slider.rowLines(width, effortOn));
 

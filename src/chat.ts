@@ -23,7 +23,7 @@ import {
 } from "./diff.ts";
 import {
   CtxHistory, ToastManager, newRun, ocReceiptLines,
-  ocFinishRun, type RunRecord, type Receipt,
+  ocFinishRun, ocMakeReceipt, type RunRecord, type Receipt,
 } from "./receipt.ts";
 
 const sgr = (open: number, close: number) => (s: string) => `\x1b[${open}m${s}\x1b[${close}m`;
@@ -92,7 +92,6 @@ class Hang implements Component {
 }
 
 // the timeline: each prompt is a node, and the rail runs down the transcript from it
-const USER_NODE = " " + RAIL.node + " ";
 const RAIL_LINE = " " + RAIL.line + " ";
 // tool branches: lead is the call's own line, cont is what its detail lines hang from
 // grid: node glyph col 1, top-level text col 3; child glyph col 4, child text col 6
@@ -271,13 +270,15 @@ export class StatusBar implements Component {
     this.lastUsageEv = { in: this.inTokens, out: this.outTokens };
   }
 
-  // tokens spent across the whole run so far (usage events are per step) + the reply being written
+  // ↑ is the input of the latest step: the context the model last read. every step re-reads the whole
+  // context, so adding the steps up would count the same text again on each tool call.
+  // ↓ is the output summed over the run, plus the reply being written
   runIn = 0;
   runOut = 0;
   runDraft = 0;
   addUsage(out?: number, input?: number) {
     if (Number.isFinite(out)) this.runOut += out ?? 0;
-    if (Number.isFinite(input)) this.runIn += input ?? 0;
+    if (Number.isFinite(input)) this.runIn = input ?? 0;
   }
   setDraft(chars: number) { this.runDraft = Math.max(0, Math.round((chars || 0) / 4)); }
   resetRunTokens() { this.runIn = 0; this.runOut = 0; this.runDraft = 0; }
@@ -581,7 +582,8 @@ class StreamingReply implements Component {
 
   render(width: number): string[] {
     const out: string[] = [];
-    const rail = (l: string) => (l.trim() ? RAIL_LINE + l : RAIL_LINE.trimEnd());
+    // reply text is bold, the same as the user's message
+    const rail = (l: string) => (l.trim() ? RAIL_LINE + userTint(l) : RAIL_LINE.trimEnd());
     const w = Math.max(1, width - visibleWidth(RAIL_LINE));
     if (this.md && this.mdText.trim()) out.push(...this.md.render(w).map(rail));
     const tail = this.tailText.replace(/^\n+/, "");
@@ -594,7 +596,6 @@ class StreamingReply implements Component {
     }
     // the reply's first line is its node on the timeline, in the accent colour so it
     // reads as the agent's, while the prompt's node stays the user's
-    if (out.length) out[0] = " " + cyan(RAIL.node) + " " + out[0].slice(RAIL_LINE.length);
     return out;
   }
 
@@ -613,6 +614,10 @@ export class ChatView extends Container {
   readonly runStatus = new RunStatusLine();
 
   sessionId: string | null = null;
+  agentName = "";
+  // same fallback the greeter uses: config.json, then the login name
+  userName = CFG.username || process.env.USER || process.env.LOGNAME || process.env.USERNAME || "you";
+  private headerShown = false;
   sessCost: number | null = null;
   sessModel = "";
   totalTokens: number | null = null;
@@ -638,8 +643,19 @@ export class ChatView extends Container {
   setSessionId(id: string) { this.sessionId = id; }
   setSessModel(m: string) { this.sessModel = m; this.status.setModel(m); }
   setEffort(label: string) { this.status.setEffort(label); }
+  setAgent(name: string) { this.agentName = name; this.runStatus.setAgent(name); }
+
+  // the agent's header: same bold node and column as the user's prompt node. shown once per turn,
+  // just before its first user-facing message (the reply text); thinking and tool calls don't get it
+  private agentHeader() {
+    if (this.headerShown) return;
+    this.headerShown = true;
+    this.ensureGap("assistant");
+    this.addChild(new Text(` ${RAIL.nodeNow} ${this.agentName || "agent"}`, 0, 0));
+  }
 
   beginRun() {
+    this.headerShown = false;
     if (this.run && !this.run.receipted && this.run.idleAt && Date.now() - this.run.idleAt < 5000) {
       this.run.idleAt = 0;
     } else {
@@ -670,10 +686,12 @@ export class ChatView extends Container {
   }
 
   addUser(text: string) {
+    this.headerShown = false;
     this.openGroup = null;
     this.ensureGap("user");
     this.transcript.push({ role: "user", text });
-    this.addChild(new Hang(new Markdown(text, 0, 0, markdownTheme), USER_NODE, RAIL_LINE, userTint));
+    this.addChild(new Text(` ${RAIL.node} ${this.userName}`, 0, 0));
+    this.addChild(new Hang(new Markdown(text, 0, 0, markdownTheme), RAIL_LINE, RAIL_LINE, userTint));
   }
 
   // a local shell command, shown as a tool call so it matches the rest of the transcript
@@ -687,13 +705,21 @@ export class ChatView extends Container {
     this.md = null; this.mdText = "";
   }
 
+  // a block that already draws its own rail (the greeter): added as-is, no extra prefix
+  addBlock(text: string) {
+    this.openGroup = null;
+    this.ensureGap("system");
+    this.transcript.push({ role: "system", text });
+    this.addChild(new Text(text, 0, 0));
+  }
+
   addSystem(text: string) {
     if (this.toastManager.maybeToast(text)) return;
     this.openGroup = null;
     this.ensureGap("system");
     this.transcript.push({ role: "system", text });
-    if (hasMarkdown(text)) this.addChild(new Markdown(text, 0, 0, systemMarkdownTheme));
-    else this.addChild(new Text(dim(text), 0, 0));
+    if (hasMarkdown(text)) this.addChild(new Hang(new Markdown(text, 0, 0, systemMarkdownTheme), RAIL_LINE, RAIL_LINE));
+    else this.addChild(new Hang(new Text(dim(text), 0, 0), RAIL_LINE, RAIL_LINE));
   }
 
   showToast(text: string) { this.toastManager.show(text); }
@@ -743,6 +769,8 @@ export class ChatView extends Container {
   private ensureReasoning() {
     if (!this.curReasoning) {
       this.curReasoning = { box: new ThinkingBlock(), text: "" };
+      // one line of rail above the thinking block, so it sits apart from what came before
+      this.addChild(new Text(dim(" " + RAIL.line), 0, 0));
       this.addChild(this.curReasoning.box);
       this.reasoningAll.push(this.curReasoning);
     }
@@ -750,6 +778,7 @@ export class ChatView extends Container {
   }
   private ensureMarkdown() {
     if (!this.md) {
+      this.agentHeader();
       this.ensureGap("assistant");
       this.openGroup = null;
       this.md = new StreamingReply();
@@ -898,7 +927,7 @@ export class ChatView extends Container {
       case "error":
         this.openGroup = null;
         this.ensureGap("system");
-        this.addChild(new Text(red("error: " + (ev.text ?? "unknown")), 0, 0));
+        this.addChild(new Hang(new Text(red("error: " + (ev.text ?? "unknown")), 0, 0), RAIL_LINE, RAIL_LINE));
         if (this.run && !this.run.providerError) this.run.providerError = String(ev.text ?? "");
         break;
       case "queued": this.addSystem(`queued (position ${ev.position ?? "?"})`); break;
@@ -914,9 +943,6 @@ export class ChatView extends Container {
     // the last paragraph streams in as plain text; once the reply is over, render the whole
     // thing as markdown so *italics*, **bold** and the rest show up
     if (this.md && this.mdText.trim()) this.md.setText(replyText(this.mdText), true);
-    // the last paragraph streams in as plain text; once the reply is over, render the whole
-    // thing as markdown so *italics*, **bold** and the rest show up
-    if (this.md && this.mdText.trim()) this.md.setText(replyText(this.mdText), true);
     if (this.mdText.trim()) this.transcript.push({ role: "assistant", text: this.mdText });
     const run = this.run;
     let result = { ms: 0, bits: "", isError: false };
@@ -924,6 +950,13 @@ export class ChatView extends Container {
       const fin = ocFinishRun(run, "done");
       result = fin;
       run.idleAt = Date.now();
+      // the receipt closes the turn on the rail: time, tools, files, tokens. one per run
+      const rec = ocMakeReceipt(run, {
+        totalTokens: this.totalTokens, sessCost: this.sessCost,
+        finalModel: this.finalModel, finalMsgCost: this.finalMsgCost,
+        finalUsage: this.finalUsage, estChars: this.estChars,
+      });
+      if (rec) this.addChild(new ReceiptLines(rec, this.sessModel, this.totalTokens));
     }
     this.lastFinish = result;
     return result;
