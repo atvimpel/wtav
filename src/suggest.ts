@@ -22,6 +22,8 @@ export const SLASH: Suggestion[] = [
   { label: "model", value: "/model", description: "pick who answers next" },
   { label: "agent", value: "/agent", description: "start a chat with an agent: /agent <name>, /agent add <name>, /agent default <name>" },
   { label: "tuning", value: "/tuning", description: "how hard i think, and how fast i go" },
+  { label: "settings", value: "/settings", description: "the on/off bits: what shows, and how" },
+  { label: "verbose", value: "/verbose", description: "tool calls for this chat: off hides them, on shows, full expands" },
   { label: "thinking", value: "/thinking", description: "show or hide my brain noises" },
   { label: "plan", value: "/plan", description: "the plan, or: next, finish, edit, clear" },
   { label: "approvals", value: "/approvals", description: "ask before each tool runs, or just let it rip" },

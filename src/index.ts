@@ -20,6 +20,8 @@ import { clampEffort, effortName, effortSettings, effortPickerItems, parseEffort
 import { ChatBarChips, QueueBar, chatBarBorderColor, chatBarShortIds, type ChatBarSeg } from "./chatbar.ts";
 import { Composer, normalizeKey } from "./composer.ts";
 import { suggestFor } from "./suggest.ts";
+import { SettingsPanel } from "./settings.ts";
+import { VERBOSE_FROM_TOOLS, VERBOSE_NAMES, type VerboseMode, type ThinkMode } from "./chat.ts";
 import { EffortBoltPanel, chargedAt } from "./slider.ts";
 import { Questionnaire, parseAsk, type AskQuestion } from "./questionnaire.ts";
 import { spawn, spawnSync } from "node:child_process";
@@ -81,7 +83,8 @@ const chatBarState = {
   getBottomSegs: (): ChatBarSeg[] => {
     const segs: ChatBarSeg[] = [];
     // while a run is going, its state is shown only in the rule above the composer
-    if (!chatBarBusy && lastDone && lastDone.bits) segs.push({ p: 0, t: `${lastDone.isError ? "✗" : "✓"} ${lastDone.bits}`, k: lastDone.isError ? "red" : "dim" });
+    // once a reply has finished, the bar shows just its result (time and tools are on the receipt)
+    if (!chatBarBusy && lastDone && lastDone.bits) segs.push({ p: 0, t: lastDone.isError ? "✗ error" : "✓ done", k: lastDone.isError ? "red" : "dim" });
     if (agent && showAgentInBar) segs.push({ p: -1, t: agent, k: "agent" });
     const boltText = boltSegText();
     if (boltText) segs.push({ p: 1.5, t: boltText, k: "bolt" });
@@ -360,6 +363,8 @@ function readDefaultAgent(): string {
 let DEFAULT_AGENT = readDefaultAgent();
 let agent = DEFAULT_AGENT;
 view.setAgent(agent);
+view.setVerbose(VERBOSE_FROM_TOOLS[CFG.toolCalls] ?? "on");
+view.setThinking(CFG.thinkingBlocks);
 // the agent shows in the composer bar only for a session that is just starting, not one being resumed
 let showAgentInBar = false;
 const AGENT_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -401,6 +406,8 @@ function startNewChat(name: string): void {
   sid = newSid(); view.setSessionId(sid);
   view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
   setPlan(null);
+  view.setVerbose(VERBOSE_FROM_TOOLS[CFG.toolCalls] ?? "on");
+  view.setThinking(CFG.thinkingBlocks);
   view.addBlock(ocGreeterBlock());
   if (name && name !== DEFAULT_AGENT) view.showToast(`new chat with ${agent}`);
   tui.requestRender();
@@ -491,7 +498,7 @@ async function loadModelFromServer(): Promise<void> {
 void loadModelFromServer();
 
 function chatSettingsForSend(): Record<string, unknown> | null {
-  const base = { bolt, agent };
+  const base = { bolt, agent, verbose: view.verbose, thinking: view.thinkingMode };
   // the server binds a chat to its agent on the first prompt; later prompts just repeat it
   if (!effortLoaded) return model ? { model, ...base } : base;
   return {
@@ -911,6 +918,9 @@ function applyChatSettings(st?: Record<string, unknown>): void {
   showAgentInBar = false;
   if (typeof st.show_thinking === "boolean") view.showThinking = st.show_thinking;
   if (typeof st.expand_tools === "boolean") view.expandTools = st.expand_tools;
+  // a chat keeps its own tool and thinking display; chats saved before these existed take the /settings defaults
+  view.setVerbose(typeof st.verbose === "string" && ["off", "on", "full"].includes(st.verbose) ? (st.verbose as VerboseMode) : (VERBOSE_FROM_TOOLS[CFG.toolCalls] ?? "on"));
+  view.setThinking(typeof st.thinking === "string" && ["hide", "collapse", "expand"].includes(st.thinking) ? (st.thinking as ThinkMode) : CFG.thinkingBlocks);
   modelLabel = labelForSpec(model);
 }
 
@@ -1224,6 +1234,26 @@ function openEffort(): void {
 }
 
 // effort and bolt in one overlay: up/down switch menus, enter commits both
+// /verbose [off|on|full]: how tool calls show in this chat. it's saved with the chat, so it holds for the session
+function setVerboseCommand(arg: string): void {
+  const v = arg.trim().toLowerCase();
+  if (!v) return view.addSystem(`tool calls are ${VERBOSE_NAMES[view.verbose]} · usage: /verbose [off|on|full]`);
+  if (v !== "off" && v !== "on" && v !== "full") return view.addSystem(`unknown mode "${arg.trim()}" — use /verbose off, on or full`);
+  view.setVerbose(v as VerboseMode);
+  if (!incognito) postChatSettings(sid, { verbose: v }).catch(() => {});
+  view.showToast(`tool calls ${VERBOSE_NAMES[v as VerboseMode]}`);
+  tui.requestRender();
+}
+
+// /settings: changes take effect at once; the panel closes back to the composer
+function openSettings(): void {
+  editor.setOverlay(new SettingsPanel(
+    () => { editor.setOverlay(null); refocusEditor(); tui.requestRender(true); },
+    () => tui.requestRender(),
+  ));
+  tui.requestRender(true);
+}
+
 function openEffortBolt(focus: "effort" | "bolt"): void {
   if (busy) return view.showToast("wait for the reply to finish first");
   view.status.setMode("PICKER");
@@ -1410,6 +1440,7 @@ function runCommand(full: string): void {
     }
     case "/thinking": view.toggleThinking(); return;
     case "/output": view.toggleTools(); return;
+    case "/verbose": setVerboseCommand(arg); return;
     case "/copy": copyLastCodeBlock(); return;
     case "/copy-reply": copyLastReply(); return;
     case "/context": showCtxOverlay(); return;
@@ -1442,6 +1473,7 @@ function runCommand(full: string): void {
     }
     case "/history": openPromptHistory(); return;
     case "/scroll": toggleNativeScroll(); return;
+    case "/settings": openSettings(); return;
     case "/help": view.addSystem(HELP); return;
     default: view.addSystem(`unknown command: ${cmd} (try /help)`);
   }

@@ -603,9 +603,21 @@ class StreamingReply implements Component {
 }
 
 
+// how tool calls show in this chat: off hides them, on shows them, full always expands them
+export type VerboseMode = "off" | "on" | "full";
+// how thinking shows: hide leaves it out, collapse shows a summary, expand shows the text
+export type ThinkMode = "hide" | "collapse" | "expand";
+// the /settings choices map onto those modes
+export const VERBOSE_FROM_TOOLS: Record<string, VerboseMode> = { hide: "off", show: "on", expand: "full" };
+export const VERBOSE_NAMES: Record<VerboseMode, string> = { off: "hidden", on: "shown", full: "expanded" };
+
 export class ChatView extends Container {
   showThinking = false;
   expandTools = false;
+  verbose: VerboseMode = "on";
+  thinkingMode: ThinkMode = "collapse";
+  // tool cards kept off the timeline while tool calls are hidden; a failed one can still be let back in
+  private hiddenCards = new Set<ToolCard>();
   title = "";
   onTitle?: (title: string) => void;
   readonly status = new StatusBar();
@@ -761,6 +773,13 @@ export class ChatView extends Container {
       : `reasoning hidden${n ? "" : " (none yet)"}`);
   }
   toggleTools() { this.expandTools = !this.expandTools; }
+  setVerbose(v: VerboseMode) { this.verbose = v; this.expandTools = v === "full"; }
+  setThinking(m: ThinkMode) { this.thinkingMode = m; this.showThinking = m === "expand"; }
+  // a tool card goes on the timeline unless tool calls are hidden in this chat
+  private attachCard(card: ToolCard) {
+    if (this.verbose === "off") this.hiddenCards.add(card);
+    else this.groupFor().add(card);
+  }
 
   private newSegment() { this.md = null; this.mdText = ""; this.curReasoning = null; this.openGroup = null; }
   private paintReasoning(r: { box: ThinkingBlock; text: string }) {
@@ -770,8 +789,10 @@ export class ChatView extends Container {
     if (!this.curReasoning) {
       this.curReasoning = { box: new ThinkingBlock(), text: "" };
       // one line of rail above the thinking block, so it sits apart from what came before
-      this.addChild(new Text(dim(" " + RAIL.line), 0, 0));
-      this.addChild(this.curReasoning.box);
+      if (this.thinkingMode !== "hide") {
+        this.addChild(new Text(dim(" " + RAIL.line), 0, 0));
+        this.addChild(this.curReasoning.box);
+      }
       this.reasoningAll.push(this.curReasoning);
     }
     this.paintReasoning(this.curReasoning);
@@ -872,7 +893,7 @@ export class ChatView extends Container {
           card.label = ((c as { label?: ToolLabel }).label) ?? null;
           this.cards.set(c.id, card);
           this.lastCard = card;
-          this.groupFor().add(card);
+          this.attachCard(card);
           if (this.run) {
             this.run.tools++;
             this.run.calls.push({ name: String(c.name || ""), t0: Date.now(), t1: null, failed: false });
@@ -887,9 +908,14 @@ export class ChatView extends Container {
           const args = this.pendingArgs.get(ev.id) ?? {};
           card = new ToolCard(this, ev.name ?? "tool", targetOf(ev.name ?? "", args), args);
           card.label = (ev as { label?: ToolLabel }).label ?? null;
-          this.groupFor().add(card);
+          this.attachCard(card);
         }
         card.finish(String(ev.out ?? ""), Boolean(ev.denied));
+        // a hidden tool call still shows when it fails, if keepFailedTools is on in /settings
+        if (this.hiddenCards.has(card) && (card.state === "failed" || card.state === "denied") && CFG.keepFailedTools) {
+          this.hiddenCards.delete(card);
+          this.groupFor().add(card);
+        }
         this.lastRole = "tool";
         this.transcript.push({ role: "tool", text: `${ev.name ?? "tool"}: ${String(ev.out ?? "")}` });
         const call = this.run?.calls.find((x) => x.t1 == null && x.name === (ev.name ?? ""));

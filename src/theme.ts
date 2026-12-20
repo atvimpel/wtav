@@ -62,6 +62,11 @@ export const CFG = {
   receiptGlyph: "\u25b0",
   receiptLegend: true,
   receiptVia: "auto" as "auto" | "always" | "never",
+  // /settings defaults for a new chat: tool calls hide | show | expand, thinking hide | collapse | expand
+  toolCalls: "show" as "hide" | "show" | "expand",
+  thinkingBlocks: "collapse" as "hide" | "collapse" | "expand",
+  // a failed tool call stays visible even when tool calls are hidden
+  keepFailedTools: true,
   glyphPack: (process.env.OC_GLYPH_PACK as string) || "blocks",
   loaderFrames: ["◐", "◓", "◑", "◒"] as string[],
   sparkGlyphs: "pack" as string,
@@ -133,6 +138,29 @@ export const CFG = {
     "_default": ["working the problem", "turning the gears", "making a little progress", "on it; one thing at a time"],
   } as Record<string, string[]>,
 };
+
+// settings.json in the data folder: changes made in /settings, applied over the defaults above
+function settingsFile(): string {
+  const dir = process.env.VIMPEL_DATA_DIR || process.env.PCCHAT_DATA || process.env.PCCHAT_DIR || path.join(os.homedir(), ".pcchat");
+  return path.join(dir, "settings.json");
+}
+const SAVED: Record<string, unknown> = (() => {
+  try {
+    const p = JSON.parse(fs.readFileSync(settingsFile(), "utf8"));
+    return p && typeof p === "object" ? p : {};
+  } catch { return {}; }
+})();
+for (const [k, v] of Object.entries(SAVED)) if (k in CFG) (CFG as any)[k] = v;
+
+// takes effect at once (the composer and receipt read CFG on every render) and is kept for next time
+export function setSetting(key: string, value: unknown): void {
+  (CFG as any)[key] = value;
+  SAVED[key] = value;
+  try {
+    fs.mkdirSync(path.dirname(settingsFile()), { recursive: true });
+    fs.writeFileSync(settingsFile(), JSON.stringify(SAVED, null, 2));
+  } catch {}
+}
 
 export function paletteName(): string { return "terminal"; }
 export function darkPalette(): Palette { return PALETTES[paletteName()]; }
