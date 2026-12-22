@@ -179,6 +179,19 @@ the toast area takes zero rows when nothing is showing, so nothing shifts when o
 - a reply keeps running on the server when the window goes away. attaching again replays the transcript plus the events of the run so far (tool calls, streaming text), then keeps following it live
 - every open chat holds one subscription to `/api/events/<sid>`. a message sent from another vimpel pointed at the same server (set `OC_URL` on the second computer, bind with `VIMPEL_HOST`) shows up here as it happens, and this tui follows that reply too
 
+## computer use
+
+vimpel can look at your desktop and act on it: take screenshots, click, type, and press keys in your desktop apps.
+
+> ⚠ **it can see what's on your screen.** when computer use is on, the model can take screenshots of your desktop, which includes every open window: messages, documents, and anything else visible, such as passwords or private chats. only turn it on when you're comfortable with that, and close sensitive windows before asking it to do anything.
+
+- screenshots come from `backend/screen.py`, which is also the fallback when `desktop.py` can't do a step on its own
+- click, type, and key actions go through `backend/desktop.py` and always ask for approval before they run
+- **it needs a vision model.** screenshots go to the model as images, so the model you pick has to accept image input. a text-only model can't use computer use.
+- **screenshots go to your model provider.** they're sent to whichever provider the active model belongs to (openai, anthropic, gemini, or an openai-compatible url you set). they aren't processed locally. whether a provider uses that data for model training depends on that provider's data policy and your account settings with them, and it can differ between providers and plans. check the policy for each provider whose key you use before turning computer use on. if the url points at a server you run yourself, the screenshots stay on your own machines.
+
+> ⚠ **real alpha, hyprland only.** right now computer use expects hyprland. on other window managers or desktops it will likely misbehave or do nothing. expect rough edges, and try it somewhere harmless first.
+
 ## requirements
 
 - python 3.10+
