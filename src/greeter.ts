@@ -1,6 +1,8 @@
 import { execSync, type ExecSyncOptionsWithStringEncoding } from "node:child_process";
 import * as path from "node:path";
-import { CFG, darkPalette, terminalInk } from "./theme.ts";
+import { truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { CFG, darkPalette, hotStops, animClock, animMs, animOn } from "./theme.ts";
+import { greyShimmer } from "./shimmer.ts";
 import { RAIL } from "./layout.ts";
 
 // title icon: a right-pointing triangle (U+25B6)
@@ -18,6 +20,8 @@ const TIPS = [
   "ctrl+g grabs the last code block, quick and easy",
   "/tuning is how hard i think and how fast i go",
   "/context shows what's packed into my head right now",
+  "/depth hide, show or expand sets tool detail for this chat",
+  "/progress shows the plan, or: next, finish, edit, clear",
 ];
 const SESSION_TIP = pick(...TIPS);
 
@@ -68,19 +72,63 @@ export function ocGreeting(now?: Date): string {
   return cache.text;
 }
 
+// the vimpel's bulb, the top of the rail: lit in the scheme's hottest colour, the rail runs down from it
+function bulb(): string {
+  const stops = hotStops();
+  const [r, g, b] = stops[stops.length - 1];
+  return `\x1b[38;2;${r};${g};${b}m${RAIL.nodeNow}\x1b[39m`;
+}
+
+// the poles and branches are the chat's own rail, so the start screen hangs off the same line the rest of the chat does
+const ACCENT = (s: string) => {
+  const accent = darkPalette().accent;
+  return accent ? `\x1b[${accent}m${s}\x1b[39m` : s;
+};
+
+// the start screen: a bulb at the top, the rail running down from it, the name and greeting, the folder, git state and
+// clock, and the tip at the foot of the rail. every line is cut to the terminal's width, so a narrow window clips
 export function ocGreeterBlock(now?: Date): string {
+  const cols = process.stdout.columns || 80;
+  const fit = (line: string) => truncateToWidth(line, cols);
   const text = ocGreeting(now);
   const cut = text.indexOf(" · ");
   const greet = cut < 0 ? text : text.slice(0, cut);
   const meta = cut < 0 ? "" : text.slice(cut + 3);
-  const accent = terminalInk(darkPalette().accent);
-  // the greeting is a section on the rail: the brand is the start node, the greeting hangs off it
-  const brand = `${accent(RAIL.nodeNow)} \x1b[1m${CFG.brand}\x1b[22m \x1b[38;2;255;154;60m▌\x1b[39m${CFG.version ? ` \x1b[2m${CFG.version}\x1b[22m` : ""}`;
-  const greetLine = `\x1b[1m${greet}\x1b[22m`;
-  const metaLine = meta ? `\x1b[2m${meta}\x1b[22m` : "";
+  const version = CFG.version ? `  \x1b[2m${CFG.version}\x1b[22m` : "";
+  const brand = `\x1b[1m${CFG.brand}\x1b[22m${version}`;
   const tip = `\x1b[2m${ocSessionTip()}\x1b[22m`;
-  const lines = [` ${brand}`, ` ${RAIL.line}`, ` ${RAIL.branch} ${greetLine}`];
-  if (metaLine) lines.push(` ${RAIL.line}  ${metaLine}`);
-  lines.push(` ${RAIL.line}`, ` ${RAIL.line}  ${tip}`);
-  return lines.join("\n");
+  const line = ACCENT(RAIL.line);
+  return [
+    fit(` ${bulb()} ${brand}`),
+    fit(` ${line} \x1b[1m${greet}\x1b[22m`),
+    fit(` ${line} ${meta ? `\x1b[2m${meta}\x1b[22m` : ""}`),
+    fit(` ${line}`),
+    fit(` ${ACCENT(RAIL.last)} ${tip}`),
+  ].join("\n");
+}
+
+// the launch card: the start screen with a loading line under it while the app connects. it stops on its own
+// once finish() is called, and the greeter stays in place
+export class LaunchCard implements Component {
+  private done = false;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  constructor(private redraw: () => void, private label = "getting things ready") {
+    if (animOn()) this.timer = setInterval(() => this.redraw(), animMs(120));
+  }
+  finish(): void {
+    if (this.done) return;
+    this.done = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.redraw();
+  }
+  render(width: number): string[] {
+    const block = ocGreeterBlock().split("\n");
+    if (this.done) return block;
+    const frames = RAIL.frames;
+    const frame = frames[Math.floor(animClock() / animMs(120)) % frames.length];
+    const cols = process.stdout.columns || width || 80;
+    return [...block, "", truncateToWidth(`  ${ACCENT(frame)} ${greyShimmer(this.label + "…")}`, cols)];
+  }
+  invalidate(): void {}
 }

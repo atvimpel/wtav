@@ -9,13 +9,14 @@ import {
 } from "@earendil-works/pi-tui";
 import type { ChatEvent } from "./client.ts";
 import { ThinkingBlock } from "./thinking.ts";
+import { ImageBlock, type ImageRef } from "./image-block.ts";
 import { toolArgSummary, toolResultSummary } from "./tool-summary.ts";
 import { RunStatusLine } from "./run-status.ts";
 import { RAIL, railRow } from "./layout.ts";
 import { toolVerb, thinkVerb, nextThinkVerb } from "./verbs.ts";
 import { basename } from "node:path";
 import { spawnSync } from "node:child_process";
-import { CFG, ocRand, ocTokFmt, ocLoaderFrames, ocDurFine, ORANGE_RAMP, darkPalette, terminalInk } from "./theme.ts";
+import { CFG, ocRand, ocTokFmt, ocLoaderFrames, ocDurFine, ORANGE_RAMP, darkPalette, terminalInk, animClock, animMs } from "./theme.ts";
 import {
   dim as diffDim, bold as diffBold, red as diffRed, green as diffGreen,
   ocDiffHunksFor, ocDiffHunkCounts, ocDiffMode, ocDiffRenderSplit, ocDiffRenderUnified, ocDiffHasBothSides,
@@ -32,9 +33,10 @@ const bold = sgr(1, 22);
 const italic = sgr(3, 23);
 const underline = sgr(4, 24);
 const strike = sgr(9, 29);
-const red = terminalInk(darkPalette().error);
-const green = terminalInk(darkPalette().success);
-const cyan = terminalInk(darkPalette().accent);
+// read the palette on each call, so a colour scheme picked in /settings applies to open chats at once
+const red = (s: string) => terminalInk(darkPalette().error)(s);
+const green = (s: string) => terminalInk(darkPalette().success)(s);
+const cyan = (s: string) => terminalInk(darkPalette().accent)(s);
 
 export const markdownTheme: MarkdownTheme = {
   heading: (t) => bold(t),
@@ -319,7 +321,7 @@ export class StatusBar implements Component {
 
   busyText(): string {
     const frames = ocLoaderFrames();
-    const frame = frames[Math.floor(Date.now() / 90) % frames.length] || "";
+    const frame = frames[Math.floor(animClock() / animMs(90)) % frames.length] || "";
     const verb = this.liveTool ? toolVerb(this.liveTool.name) : this.thinkVerb;
     const base = `${frame} ${verb}…`;
     const tok = this.tokenText();
@@ -699,13 +701,14 @@ export class ChatView extends Container {
     return this.openGroup;
   }
 
-  addUser(text: string) {
+  addUser(text: string, images: ImageRef[] = []) {
     this.headerShown = false;
     this.openGroup = null;
     this.ensureGap("user");
     this.transcript.push({ role: "user", text });
     this.addChild(new Text(` ${RAIL.node} ${this.userName}`, 0, 0));
-    this.addChild(new Hang(new Markdown(text, 0, 0, markdownTheme), RAIL_LINE, RAIL_LINE, userTint));
+    if (text) this.addChild(new Hang(new Markdown(text, 0, 0, markdownTheme), RAIL_LINE, RAIL_LINE, userTint));
+    for (const img of images) this.addChild(new ImageBlock(img));
   }
 
   // a local shell command, shown as a tool call so it matches the rest of the transcript

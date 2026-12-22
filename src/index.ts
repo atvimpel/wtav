@@ -9,13 +9,15 @@ import {
 import { RAIL, railGap } from "./layout.ts";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { ContextOverlay } from "./context-overlay.ts";
 import { ChatView, parseGitStatus, pushPromptHistory } from "./chat.ts";
-import { streamChat, streamBus, postStop, waitForStop, newSid, listModels, listSessions, loadSession, getConfig, getContext, postConfig, postChatSettings, postQueue, injectQueue, getQueue, clearQueue, modelLabelFromList, type ModelList, type SessionRow, type ChatEvent, type QueueRow } from "./client.ts";
+import { findImagePaths, imageMime, MAX_IMAGE_BYTES } from "./attach.ts";
+import { type ImageRef } from "./image-block.ts";
+import { streamChat, uploadAttachment, type AttMeta, streamBus, postStop, waitForStop, newSid, listModels, listSessions, loadSession, getConfig, getContext, postConfig, postChatSettings, postQueue, injectQueue, getQueue, clearQueue, modelLabelFromList, type ModelList, type SessionRow, type ChatEvent, type QueueRow } from "./client.ts";
 import { openPicker, pickerOpen } from "./picker.ts";
-import { CFG, ocDur, ocRand, ORANGE_RAMP } from "./theme.ts";
-import { ocGreeterBlock, ocSessionTip } from "./greeter.ts";
+import { CFG, ocDur, ocRand, ORANGE_RAMP, animMs, animOn, boltStops, warmSgr, paintTerminal, setSetting, onSettingChange } from "./theme.ts";
+import { ocGreeterBlock, ocSessionTip, LaunchCard } from "./greeter.ts";
 import { clampEffort, effortName, effortSettings, effortPickerItems, parseEffort, effortSummary, type EffortLevel } from "./effort.ts";
 import { ChatBarChips, QueueBar, chatBarBorderColor, chatBarShortIds, type ChatBarSeg } from "./chatbar.ts";
 import { Composer, normalizeKey } from "./composer.ts";
@@ -73,7 +75,11 @@ function copyOSC52(text: string) {
 
 const terminal = new ProcessTerminal();
 const tui = new TuiMainScreen(terminal);
+// a full redraw clears the screen, which wipes what is above the app when the terminal keeps no scrollback. in terminal
+// scrolling mode the app redraws only what changed; the app's own viewport can still force a full redraw
+const redraw = () => tui.requestRender(CFG.scrolling === "app");
 const view = new ChatView();
+let agentModeName = "";   // the agent mode, when it is not the default
 const chatBarState = {
   getText: (): string => {
     try {
@@ -81,24 +87,27 @@ const chatBarState = {
     } catch { return ""; }
   },
   getBottomSegs: (): ChatBarSeg[] => {
+    // the status line: each item is on unless the settings menu turned it off
+    const on = (k: string) => (CFG.statusLine as Record<string, boolean>)[k] !== false;
     const segs: ChatBarSeg[] = [];
     // while a run is going, its state is shown only in the rule above the composer
     // once a reply has finished, the bar shows just its result (time and tools are on the receipt)
-    if (!chatBarBusy && lastDone && lastDone.bits) segs.push({ p: 0, t: lastDone.isError ? "✗ error" : "✓ done", k: lastDone.isError ? "red" : "dim" });
-    if (agent && showAgentInBar) segs.push({ p: -1, t: agent, k: "agent" });
+    if (on("done") && !chatBarBusy && lastDone && lastDone.bits) segs.push({ p: 0, t: lastDone.isError ? "✗ error" : "✓ done", k: lastDone.isError ? "red" : "dim" });
+    if (on("agent") && agent && showAgentInBar) segs.push({ p: -1, t: agent, k: "agent" });
     const boltText = boltSegText();
-    if (boltText) segs.push({ p: 1.5, t: boltText, k: "bolt" });
-    segs.push({ p: 2, t: thinkSegText(), k: "dim" });
-    if (CFG.vimStatusClock !== false) segs.push({ p: 0, t: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), k: "dim" });
-    if (incognito) segs.push({ p: 3, t: "incognito", k: "session" });
+    if (on("bolt") && boltText) segs.push({ p: 1.5, t: boltText, k: "bolt" });
+    if (on("thinking")) segs.push({ p: 2, t: thinkSegText(), k: "dim" });
+    if (on("clock")) segs.push({ p: 0, t: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), k: "dim" });
+    if (on("incognito") && incognito) segs.push({ p: 3, t: "incognito", k: "session" });
     // moved out of the old standalone status bar: active model and the run summary.
     // tokens in/out live only in run-status.ts's rule above the composer now — that one is
     // the accurate, live-updating count (it includes the in-flight streaming draft); this
     // spot was a stale cumulative snapshot sitting right next to it looking like a duplicate.
-    if (modelLabel) segs.push({ p: 2.6, t: modelLabel, k: "dim" });
+    if (on("mode") && agentModeName) segs.push({ p: 2.4, t: agentModeName, k: "dim" });
+    if (on("model") && modelLabel) segs.push({ p: 2.6, t: modelLabel, k: "dim" });
     return segs;
   },
-  getImages: (): string[] => [],
+  getImages: (): string[] => pendingImages.map((p) => p.ref.name),
 };
 const chatBarChips = new ChatBarChips(chatBarState);
 function ocStripLeadingPadding(line: string): string {
@@ -142,9 +151,11 @@ function ocViewTop(lines: string[], h: number): number {
   const maxTop = Math.max(0, lines.length - h);
   return ocScrollStick ? maxTop : Math.min(Math.max(0, ocScrollTop), maxTop);
 }
+// blank rows above the first message, so the transcript does not start on the terminal's top edge
+const CHAT_TOP_PAD = 1;
 class OcScrollableChat implements Component {
   render(width: number): string[] {
-    const lines = view.render(width);
+    const lines = [...Array<string>(CHAT_TOP_PAD).fill(""), ...view.render(width)];
     const h = ocAvailableRows(width);
     // hand back at most h rows; the bottom components follow the transcript
     // no padding: a short transcript starts at the top of the screen and the composer follows
@@ -176,21 +187,30 @@ function ocAvailableRows(width: number): number {
   const below = ocBottomComponents().reduce((n, c) => n + c.render(width).length, 0);
   return Math.max(3, rows - below);
 }
-let nativeScroll = false;
-function toggleNativeScroll() {
+// the terminal's own scrollback is the default: the app stays on the main screen, so earlier output scrolls back.
+// /scroll switches to the app's own viewport (the alternate screen)
+let nativeScroll = CFG.scrolling !== "app";
+// switches the screen: native true leaves the alternate screen (terminal scrollback), false enters it (the app's viewport)
+function setScrollMode(native: boolean): void {
   if (!process.stdout.isTTY) return view.showToast("not a terminal");
-  if (!nativeScroll) {
-    nativeScroll = true;
+  if (native === nativeScroll) return;
+  nativeScroll = native;
+  if (native) {
     process.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[?1049l");
     view.showToast("terminal scrollback on · /scroll to return");
   } else {
-    nativeScroll = false;
     process.stdout.write("\x1b[?1049h\x1b[?1000h\x1b[?1006h");
     ocScrollableChat.scrollToBottom();
     view.showToast("internal scrolling on");
   }
-  tui.requestRender(true);
+  tui.requestRender(true); // switching screens always repaints in full
 }
+function toggleNativeScroll() {
+  // /scroll and the Scrolling setting share one value, so both stay in step
+  setSetting("scrolling", nativeScroll ? "app" : "terminal");
+}
+// the Scrolling setting switches the screen when it changes in /settings
+onSettingChange("scrolling", (v) => setScrollMode(v !== "app"));
 
 const editor = new Composer({
   state: chatBarState,
@@ -199,6 +219,37 @@ const editor = new Composer({
   commandHint: (name) => (name === "model" ? modelLabel : ""),
 });
 let sid: string = newSid();
+
+// ---- pictures: /image <path>, or a dragged or pasted picture path. they go with the next message ----
+type PendingImage = { ref: ImageRef; upload: Promise<AttMeta | null> };
+let pendingImages: PendingImage[] = [];
+let shownImages: ImageRef[] = [];   // drawn under our own message when the server echoes it back
+
+function attachImage(path: string): void {
+  const name = basename(path);
+  const mime = imageMime(path);
+  if (!mime) {
+    view.showToast(`${name} isn't a picture (png, jpg, gif or webp)`);
+    return;
+  }
+  let bytes: Buffer;
+  try { bytes = readFileSync(path); } catch {
+    view.showToast(`can't read ${name}`);
+    return;
+  }
+  if (bytes.length > MAX_IMAGE_BYTES) {
+    view.showToast(`${name} is over 8 MB`);
+    return;
+  }
+  const ref: ImageRef = { name };
+  const upload = uploadAttachment(sid, name, mime, bytes).then(
+    (att) => att,
+    (e) => { view.showToast(`couldn't attach ${name}: ${e}`); return null; },
+  );
+  pendingImages.push({ ref, upload });
+  view.showToast(`attached ${name}`);
+  tui.requestRender();
+}
 
 
 const planBar = new PlanBar();
@@ -255,6 +306,13 @@ async function queueCommand(arg: string): Promise<void> {
 editor.onCtrlEnter = async () => {
   if (!busy) return view.showToast("nothing is running to slip it into");
   void injectNext();
+};
+
+// a pasted or dragged picture path attaches the picture and stays out of the text
+editor.onPaste = (text: string) => {
+  const found = findImagePaths(text);
+  for (const p of found.paths) attachImage(p);
+  return found.text;
 };
 
 
@@ -336,7 +394,7 @@ function openPendingAsk(): void {
       refocusEditor();
     },
   }));
-  tui.requestRender(true);
+  redraw();
 }
 
 let effort: EffortLevel = 2;
@@ -408,7 +466,7 @@ function startNewChat(name: string): void {
   setPlan(null);
   view.setVerbose(VERBOSE_FROM_TOOLS[CFG.toolCalls] ?? "on");
   view.setThinking(CFG.thinkingBlocks);
-  view.addBlock(ocGreeterBlock());
+  if (CFG.startScreen !== false) view.addBlock(ocGreeterBlock());
   if (name && name !== DEFAULT_AGENT) view.showToast(`new chat with ${agent}`);
   tui.requestRender();
 }
@@ -427,9 +485,9 @@ let focused = true;
 const HYPERCODE = 5;
 let hotTimer: ReturnType<typeof setInterval> | null = null;
 function syncHotTimer(): void {
-  const wanted = effort === HYPERCODE || busy;
+  const wanted = (effort === HYPERCODE || busy) && animOn();
   if (wanted && !hotTimer) {
-    hotTimer = setInterval(() => tui.requestRender(), 90);
+    hotTimer = setInterval(() => tui.requestRender(), animMs(90));
     (hotTimer as any).unref?.();
   } else if (!wanted && hotTimer) {
     clearInterval(hotTimer);
@@ -456,7 +514,8 @@ function applyEffort(level: unknown, opts: { announce?: boolean; persist?: boole
   syncHotTimer();
   view.setEffort(effortName(effort));
   if (opts.persist && changed && !incognito) {
-    postConfig({ thinking_level: effort }).catch(() => {});
+    // the saved default is 0 to 4 (off to max); hypercode is a look, not a server level, so it saves as max
+    postConfig({ thinking_level: Math.min(effort, 4) }).catch(() => {});
     const settings: Record<string, unknown> = {
       ...(model ? { model } : {}),
       ...effortSettings(effort),
@@ -523,8 +582,9 @@ async function setAutoMode(on: boolean) {
   tui.requestRender();
 }
 async function openPermissions() {
+  // the current state is the permission mode from the server, so plan and accept-edits do not show as manual
   let on = false;
-  try { on = !!(await getConfig()).auto; } catch {}
+  try { const c = await getConfig(); on = c.agent_mode ? c.agent_mode === "auto" : !!c.auto; } catch {}
   openPicker({
     tui, above: editor, title: "permission mode",
     flat: true,
@@ -632,12 +692,21 @@ view.status.setMode("IDLE");
 view.setSessModel(modelLabel);
 view.setEffort(effortName(effort));
 view.setSessionId(sid);
-view.addBlock(ocGreeterBlock());
+// the launch card shows the start screen with a loading line under it: two seconds at most, or until the config answers
+const launchCard = CFG.startScreen !== false ? new LaunchCard(() => tui.requestRender()) : null;
+if (launchCard) view.addChild(launchCard);
+setTimeout(() => launchCard?.finish(), 2000).unref?.();
 refreshTitle();
 view.onTitle = (title) => { titleChat = title; refreshTitle(); };
 notifyInit();
-if (CFG.vimStatusClock !== false) setInterval(() => tui.requestRender(), 30000).unref?.();
-getConfig().then((c) => { view.status.setAuto(!!c.auto); tui.requestRender(); }).catch(() => {});
+if (CFG.statusLine.clock !== false && animOn()) setInterval(() => tui.requestRender(), 30000).unref?.();
+getConfig().then((c) => {
+  launchCard?.finish();
+  view.status.setAuto(!!c.auto);
+  const mode = String((c as any).agent_mode ?? "");
+  agentModeName = mode && mode !== "default" ? mode : "";
+  tui.requestRender();
+}).catch(() => {});
 view.toastManager.onChange = () => {
   tui.requestRender();
   const cur = view.toastManager.current;
@@ -746,27 +815,54 @@ function openChanges() {
   });
 }
 
+// esc stops a reply only on a double press: the first esc arms it, the second within the window stops.
+// any other key disarms it, so a stray esc never stops a run by itself.
+const ESC_STOP_WINDOW_MS = 1000;
+let escArmedAt = 0;
+let escArmTimer: ReturnType<typeof setTimeout> | null = null;
+function disarmEsc(): void {
+  escArmedAt = 0;
+  if (escArmTimer) { clearTimeout(escArmTimer); escArmTimer = null; }
+}
+
 tui.addInputListener((raw) => {
   const data = normalizeKey(raw);
+  if (data !== "\x1b") disarmEsc();
   if (data === "\x1b[I") { focused = true; return {}; }
   if (data === "\x1b[O") { focused = false; return {}; }
   if (data === "\x03" || data === "\x04") quit();
   if (data === "\x1b" && planEditing) { planEditing = false; editor.setText(""); view.showToast("plan edit cancelled"); tui.requestRender(); return {}; }
   if (data === "\x1b" && editingPrompt !== null && !busy) { editingPrompt = null; editor.setText(""); view.showToast("edit cancelled"); tui.requestRender(); return {}; }
   // esc closes an open menu first; it only stops the reply when nothing is open over the composer
-  if (data === "\x1b" && busy && !editor.overlayOpen && !editor.getText().startsWith("/")) stopActiveRun();
-  if (data === "\x14") { view.toggleThinking(); tui.requestRender(true); }
-  if (data === "\x0f") { view.toggleTools(); tui.requestRender(true); }
-  if (data === "\x18") { view.toggleTools(); tui.requestRender(true); }
-  if (data === "\x06") { view.showToast("use /find <text> — e.g. /find diff"); tui.requestRender(true); }
-  if (data === "\x07") { copyLastCodeBlock(); tui.requestRender(true); }
-  if (data === "\x19") { copyLastReply(); tui.requestRender(true); }
-  if (data === "\x1by" || data === "\x1bY") { copyLastCodeBlock(); tui.requestRender(true); }
-  if (data === "\x1bh" || data === "\x1bH") { openPromptHistory(); tui.requestRender(true); }
+  if (data === "\x1b" && busy && !editor.overlayOpen && !editor.getText().startsWith("/")) {
+    const now = Date.now();
+    if (escArmedAt && now - escArmedAt <= ESC_STOP_WINDOW_MS) {
+      disarmEsc();
+      stopActiveRun();
+    } else {
+      disarmEsc();
+      escArmedAt = now;
+      view.showToast("press esc again to stop");
+      escArmTimer = setTimeout(() => {
+        escArmedAt = 0;
+        escArmTimer = null;
+        tui.requestRender();
+      }, ESC_STOP_WINDOW_MS);
+      tui.requestRender();
+    }
+  }
+  if (data === "\x14") { view.toggleThinking(); redraw(); }
+  if (data === "\x0f") { view.toggleTools(); redraw(); }
+  if (data === "\x18") { view.toggleTools(); redraw(); }
+  if (data === "\x06") { view.showToast("use /find <text> — e.g. /find diff"); redraw(); }
+  if (data === "\x07") { copyLastCodeBlock(); redraw(); }
+  if (data === "\x19") { copyLastReply(); redraw(); }
+  if (data === "\x1by" || data === "\x1bY") { copyLastCodeBlock(); redraw(); }
+  if (data === "\x1bh" || data === "\x1bH") { openPromptHistory(); redraw(); }
   if (!busy && (data === "\x1b[A" || data === "\x1bOA") && recallPrompt(-1)) return {};
   if (!busy && (data === "\x1b[B" || data === "\x1bOB") && recallPrompt(1)) return {};
-  if (data === "\x1bg" || data === "\x1bG") { openChanges(); tui.requestRender(true); }
-  if (data === "\x12") { showCtxOverlay(); tui.requestRender(true); }
+  if (data === "\x1bg" || data === "\x1bG") { openChanges(); redraw(); }
+  if (data === "\x12") { showCtxOverlay(); redraw(); }
   return {};
 });
 
@@ -798,10 +894,10 @@ function showCtxOverlay() {
   }, () => {
     editor.setOverlay(null);
     refocusEditor();
-    tui.requestRender(true);
+    redraw();
   });
   editor.setOverlay(overlay);
-  tui.requestRender(true);
+  redraw();
 }
 
 function openTier() {
@@ -850,10 +946,10 @@ function showUsageOverlay() {
       if (normalizeKey(data) !== "\x1b") return;
       editor.setOverlay(null);
       refocusEditor();
-      tui.requestRender(true);
+      redraw();
     },
   });
-  tui.requestRender(true);
+  redraw();
 }
 
 function textOf(m: any): string {
@@ -1189,12 +1285,12 @@ function openAgent(): void {
 
 // the bolt glyph: ↯ (one cell wide) when on; "ultra" next to it shimmers yellow to orange
 const BOLT_GLYPH = "↯";
-const BOLT_HOT: [number, number, number][] = [[255, 209, 102], [255, 154, 60], [255, 209, 102]];
 let boltTick = 0;
 let boltTimer: ReturnType<typeof setInterval> | null = null;
 
 function boltShimmer(text: string): string {
   const chars = Array.from(text);
+  const BOLT_HOT = boltStops();
   return chars.map((ch, k) => {
     const t = ((boltTick / 14 - k * 0.12) % 1 + 1) % 1;
     const x = t * (BOLT_HOT.length - 1);
@@ -1207,14 +1303,14 @@ function boltShimmer(text: string): string {
 
 function boltSegText(): string {
   if (bolt === "off") return "";
-  if (bolt === "on") return `\x1b[38;5;214m${BOLT_GLYPH}\x1b[39m`;
-  return `\x1b[38;5;214m${BOLT_GLYPH}\x1b[39m ${boltShimmer("ultra")}`;
+  if (bolt === "on") return `\x1b[${warmSgr()}m${BOLT_GLYPH}\x1b[39m`;
+  return `\x1b[${warmSgr()}m${BOLT_GLYPH}\x1b[39m ${boltShimmer("ultra")}`;
 }
 
 // redraw while ultra is on so the shimmer moves; stop as soon as it isn't ultra
 function syncBoltTimer(): void {
   if (bolt === "ultra" && !boltTimer) {
-    boltTimer = setInterval(() => { boltTick++; tui.requestRender(); }, 120);
+    boltTimer = setInterval(() => { boltTick++; tui.requestRender(); }, animMs(120));
     (boltTimer as any).unref?.();
   } else if (bolt !== "ultra" && boltTimer) {
     clearInterval(boltTimer);
@@ -1234,24 +1330,38 @@ function openEffort(): void {
 }
 
 // effort and bolt in one overlay: up/down switch menus, enter commits both
-// /verbose [off|on|full]: how tool calls show in this chat. it's saved with the chat, so it holds for the session
-function setVerboseCommand(arg: string): void {
+// /depth [hide|show|expand]: how much tool detail shows in this chat, in the same words as the Tool calls setting.
+// it's saved with the chat, so it holds for the session
+function setDepthCommand(arg: string): void {
   const v = arg.trim().toLowerCase();
-  if (!v) return view.addSystem(`tool calls are ${VERBOSE_NAMES[view.verbose]} · usage: /verbose [off|on|full]`);
-  if (v !== "off" && v !== "on" && v !== "full") return view.addSystem(`unknown mode "${arg.trim()}" — use /verbose off, on or full`);
-  view.setVerbose(v as VerboseMode);
-  if (!incognito) postChatSettings(sid, { verbose: v }).catch(() => {});
-  view.showToast(`tool calls ${VERBOSE_NAMES[v as VerboseMode]}`);
+  if (!v) return view.addSystem(`tool calls are ${VERBOSE_NAMES[view.verbose]} · usage: /depth [hide|show|expand]`);
+  const mode = VERBOSE_FROM_TOOLS[v];
+  if (!mode) return view.addSystem(`unknown depth "${arg.trim()}" — use /depth hide, show or expand`);
+  view.setVerbose(mode);
+  if (!incognito) postChatSettings(sid, { verbose: mode }).catch(() => {});
+  view.showToast(`tool calls ${VERBOSE_NAMES[mode]}`);
   tui.requestRender();
 }
 
 // /settings: changes take effect at once; the panel closes back to the composer
 function openSettings(): void {
-  editor.setOverlay(new SettingsPanel(
-    () => { editor.setOverlay(null); refocusEditor(); tui.requestRender(true); },
+  // behaviour and permission rows are saved on the server; the panel shows each change at once
+  const panel = new SettingsPanel(
+    () => { editor.setOverlay(null); refocusEditor(); redraw(); },
     () => tui.requestRender(),
-  ));
-  tui.requestRender(true);
+    (patch) => {
+      // a thinking level picked in settings also applies to this chat, so the menu and /tuning agree
+      if (typeof patch.thinking_level === "number") applyEffort(patch.thinking_level, { persist: true });
+      if ("agent_mode" in patch) {
+        view.status.setAuto(patch.agent_mode === "auto");
+        agentModeName = patch.agent_mode === "default" ? "" : String(patch.agent_mode);
+      }
+      postConfig(patch).catch(() => view.showToast("could not save that setting"));
+    },
+  );
+  editor.setOverlay(panel);
+  redraw();
+  getConfig().then((c) => { panel.setServer(c as any); }).catch(() => view.showToast("could not read the server settings"));
 }
 
 function openEffortBolt(focus: "effort" | "bolt"): void {
@@ -1275,7 +1385,7 @@ function openEffortBolt(focus: "effort" | "bolt"): void {
       refocusEditor();
     },
   }));
-  tui.requestRender(true);
+  redraw();
 }
 
 async function openSessions() {
@@ -1331,6 +1441,28 @@ function runCommand(full: string): void {
   switch (cmd) {
     case "/exit":
     case "/quit": quit(); return;
+    case "/image": {
+      if (arg === "clear") {
+        pendingImages = [];
+        view.showToast("pictures removed");
+        tui.requestRender();
+        return;
+      }
+      const drop = /^drop\s+(\d+)$/.exec(arg);
+      if (drop) {
+        const n = Number(drop[1]);
+        if (n < 1 || n > pendingImages.length) return view.addSystem(`no picture ${n} to remove`);
+        const [gone] = pendingImages.splice(n - 1, 1);
+        view.showToast(`removed ${gone.ref.name}`);
+        tui.requestRender();
+        return;
+      }
+      if (!arg) return view.addSystem("usage: /image <path to a picture>, /image drop <n>, or /image clear");
+      const { paths } = findImagePaths(arg);
+      if (!paths.length) return view.addSystem(`couldn't find a picture at ${arg}`);
+      for (const p of paths) attachImage(p);
+      return;
+    }
     case "/shell": runLocalShell(arg); return;
     case "/stats": view.addShell("", renderStats().join("\n"), false, "stats"); return;
     case "/aside":
@@ -1356,7 +1488,7 @@ function runCommand(full: string): void {
     case "/stop": stopActiveRun(); return;
     case "/queue": void queueCommand(arg); return;
     case "/approvals": void openPermissions(); return;
-    case "/plan": {
+    case "/progress": {
       const sub = arg.toLowerCase();
       if (!sub) {
         if (!planBar.get()) return view.showToast("no plan in this chat yet");
@@ -1372,7 +1504,7 @@ function runCommand(full: string): void {
         view.showToast("edit the steps, one per line · enter saves · esc cancels");
         return;
       }
-      view.showToast("usage: /plan [next|finish|edit|clear]");
+      view.showToast("usage: /progress [next|finish|edit|clear]");
       return;
     }
     case "/incognito":
@@ -1380,7 +1512,7 @@ function runCommand(full: string): void {
       incognito = true;
       sid = newSid(); incognitoIds.add(sid); view.setSessionId(sid);
       view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
-      view.addBlock(ocGreeterBlock());
+      if (CFG.startScreen !== false) view.addBlock(ocGreeterBlock());
       view.showToast("incognito chat: not listed or kept in prompt history");
       liveLabel = "";
       attachLive(sid);
@@ -1441,7 +1573,7 @@ function runCommand(full: string): void {
     }
     case "/thinking": view.toggleThinking(); return;
     case "/output": view.toggleTools(); return;
-    case "/verbose": setVerboseCommand(arg); return;
+    case "/depth": setDepthCommand(arg); return;
     case "/copy": copyLastCodeBlock(); return;
     case "/copy-reply": copyLastReply(); return;
     case "/context": showCtxOverlay(); return;
@@ -1521,7 +1653,7 @@ function runFullscreen(cmd: string): void {
   } finally {
     // the TUI owns the terminal again once the program exits
     (tui as unknown as { start?: () => void }).start?.();
-    tui.requestRender(true);
+    redraw();
   }
 }
 
@@ -1544,21 +1676,26 @@ editor.onSubmit = async (text: string) => {
     return;
   }
   const msg = text.trim();
-  if (!msg) return;
+  if (!msg && !pendingImages.length) return;
   // whatever was loaded from history has now been sent (or queued) as a new message
   editingPrompt = null;
   // only real prompts go into history; slash commands are commands, not prompts
-  if (!incognito && !msg.startsWith("/")) pushPromptHistory(promptHistory, msg);
+  if (!incognito && msg && !msg.startsWith("/")) pushPromptHistory(promptHistory, msg);
   historyPos = -1;
   if (msg.startsWith("/")) { editor.setText(""); runCommand(msg); tui.requestRender(); return; }
   if (busy) {
-    // a reply is going: park the message on the server's queue. ctrl+enter pulls it in
+    // a reply is going: park the message on the server's queue. ctrl+enter pulls it in.
+    // with send-immediately (settings) it goes straight into the reply instead.
+    // pictures wait for the next send, since the queue carries text only
     editor.setText("");
-    void queuePrompt(msg);
+    if (msg) {
+      const now = CFG.queuedMessages === "send-immediately";
+      void queuePrompt(msg).then(() => (now ? injectNext() : undefined));
+    }
     return;
   }
   editor.setText("");
-  lastPrompt = msg;
+  if (msg) lastPrompt = msg;
 
   busy = true;
   refreshTitle();
@@ -1576,13 +1713,21 @@ editor.onSubmit = async (text: string) => {
     stopRequested = false;
     liveLocal = true;   // the bus echoes our own run too: the POST stream is the copy in the view
     const sent = /(^|\s)@\S/.test(msg) ? `[working directory: ${process.cwd()}]\n\n${msg}` : msg;
+    // pictures waiting to go: upload them first, so the server gets them with this message
+    const runImages = pendingImages;
+    pendingImages = [];
+    const atts = await Promise.all(runImages.map((p) => p.upload));
+    const files = runImages.flatMap((p, i) => (atts[i] ? [{ name: p.ref.name, att: atts[i] }] : []));
+    shownImages = runImages.map((p) => p.ref);
     let turns = 0;
-    for await (const ev of stoppable(streamChat({ sid, text: sent, settings: chatSettingsForSend(), temporary: incognito }))) {
+    for await (const ev of stoppable(streamChat({ sid, text: sent, settings: chatSettingsForSend(), temporary: incognito, files }))) {
       if (ev.t === "echo") {
         // our own message — and a queued one the server picked up as the next turn in this stream
         const said = echoTextOf(ev);
         if (turns > 0) lastDone = view.finish();
-        if (said) view.addUser(said);
+        const imgs = turns === 0 ? shownImages : [];
+        shownImages = [];
+        if (said || imgs.length) view.addUser(said, imgs);
         if (turns > 0) view.beginRun();
         turns++;
         tui.requestRender();
@@ -1647,11 +1792,12 @@ editor.onSubmit = async (text: string) => {
   }
 };
 
-if (process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+// no clear here: the scrollback above the prompt belongs to the user's terminal
 if (process.stdout.isTTY) {
-  process.stdout.write("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+  process.stdout.write(nativeScroll ? "\x1b[?2004h" : "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h");
   process.once("exit", () => { try { process.stdout.write("\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049l"); } catch {} });
 }
+paintTerminal();
 tui.start();
 void startup();
 

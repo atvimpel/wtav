@@ -18,6 +18,10 @@ class Ref:
     def __hash__(self): return hash(("pdfref", self.num))
 
 _PWS = b" \t\r\n\x00\x0c"
+# compiled once and matched at an offset: slicing s[i:] copied the rest of the stream on every token
+_NUM = re.compile(rb"[-+]?[0-9]*\.?[0-9]+")
+_REF_TAIL = re.compile(rb"\s+(\d+)\s+R\b")
+_KW = re.compile(rb"[A-Za-z'\"*]+")
 _PDELIM = b"()<>[]{}/%"
 
 def magic(raw):
@@ -93,14 +97,14 @@ def _pparse(s, i=0):
             if s[i:i + 1] == b"]": return arr, i + 1
             v, i = _pparse(s, i); arr.append(v)
         return arr, i
-    m = re.match(rb"[-+]?[0-9]*\.?[0-9]+", s[i:])
+    m = _NUM.match(s, i)
     if m:
         txt = m.group(); j = i + len(txt)
-        m2 = re.match(rb"\s+(\d+)\s+R\b", s[j:])
-        if m2: return Ref(int(float(txt))), j + m2.end()
+        m2 = _REF_TAIL.match(s, j)
+        if m2: return Ref(int(float(txt))), m2.end()
         try: return int(txt), j
         except ValueError: return float(txt), j
-    m = re.match(rb"[A-Za-z'\"*]+", s[i:])
+    m = _KW.match(s, i)
     if m:
         kw = m.group()
         if kw == b"true": return True, i + len(kw)
@@ -221,7 +225,11 @@ _OPS = {b"Tj", b"TJ", b"'", b'"', b"Td", b"TD", b"T*", b"Tm", b"TL", b"Tf", b"BT
 
 def _ptext(toks, fonts):
     out = []; stack = []; font = None; y = None
-    started = lambda: bool(out) and "".join(out).strip()
+    def started():
+        # scan back from the end and stop at the first visible text, instead of joining all output
+        for part in reversed(out):
+            if part.strip(): return True
+        return False
     for t in toks:
         if isinstance(t, bytes) and t in _OPS:
             if t == b"Tf":

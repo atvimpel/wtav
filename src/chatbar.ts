@@ -14,6 +14,7 @@ const dimInk = () => ink(darkPalette().dim);
 const quoteInk = () => ink(darkPalette().quote || darkPalette().dim);
 const accentInk = () => ink(darkPalette().accent);
 const errorInk = () => ink(darkPalette().error);
+const textInk = () => ink(darkPalette().text);
 const stripAnsi = (s: string) => String(s ?? "").replace(/\x1b\[[0-9;]*m/g, "");
 const visLen = (s: string) => Array.from(stripAnsi(s)).length;
 
@@ -131,15 +132,24 @@ export function attachmentChips(names: string[], width: number): string[] {
   const dimFn = quoteInk();
   const max = Math.max(12, Number(width) || 80);
   const clean = names.map((x) => String(x || "image").replace(/[\r\n]/g, ""));
-  let line = "  " + clean.map((n) => `[▧ ${n}]`).join(" ");
-  const hint = "";
-  if (visLen(line) + hint.length > max) {
-    const first = clean[0] || "image";
-    const extra = clean.length > 1 ? ` +${clean.length - 1}` : "";
-    const room = Math.max(4, max - hint.length - extra.length - 9);
-    line = "  " + `[▧ ${first.slice(0, room)}${first.length > room ? "…" : ""}${extra}]`;
+  const chips = clean.map((n, k) => `[${k + 1} ▧ ${n}]`);
+  // as many chips as fit, then "+N" for the rest
+  let shown: string[] = [];
+  for (const c of chips) {
+    const rest = chips.length - shown.length - 1;
+    const tail = rest > 0 ? ` +${rest}` : "";
+    if (visLen("  " + [...shown, c].join(" ") + tail) > max) break;
+    shown.push(c);
   }
-  return [accent(line) + dimFn(hint)];
+  if (!shown.length) {
+    const room = Math.max(4, max - 14);
+    shown = [`[1 ▧ ${clean[0].slice(0, room)}…]`];
+  }
+  const left = chips.length - shown.length;
+  let line = "  " + shown.join(" ") + (left > 0 ? ` +${left}` : "");
+  const hint = "  /image drop <n> · /image clear";
+  const tail = visLen(line) + visLen(hint) <= max ? hint : "";
+  return [accent(line) + dimFn(tail)];
 }
 
 // ---- queued messages (shown above the composer while a reply is going) ----
@@ -233,7 +243,7 @@ function infoInk(value: string): string {
 }
 function renderSeg(x: ChatBarSeg): string {
   if (x.t.includes("\x1b[38;2;")) return x.t;
-  return x.p >= 2 ? infoInk(x.t) : x.t;
+  return x.p >= 2 ? infoInk(x.t) : textInk()(x.t);
 }
 function shed(segs: ChatBarSeg[]): ChatBarSeg[] {
   const out = [...segs];

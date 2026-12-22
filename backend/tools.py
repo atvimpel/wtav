@@ -10,7 +10,7 @@ where ``d`` is the runtime context of the running chat:
     d["cfg"]      the resolved configuration
     d["timeout"]  shell timeout in seconds
 """
-import base64, datetime, json, os, queue, re, signal, subprocess, threading, time, urllib.request, urllib.error, uuid
+import base64, datetime, json, os, queue, re, shlex, shutil, signal, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 from urllib.parse import urlparse
 
 from backend import config as C
@@ -187,13 +187,24 @@ def T(n, d, p, w=False, opt=()):
                            "required": [k for k in p if k not in opt]}}
 
 
+def TS(n, d, props, required=(), w=False):
+    """Typed tool: props are full JSON schemas (type, enum, bounds, descriptions), not just strings."""
+    return {"name": n, "description": d, "write": w,
+            "parameters": {"type": "object", "properties": props, "required": list(required)}}
+
+
+_INT = lambda desc, lo=None, hi=None: {k: v for k, v in {"type": "integer", "description": desc,
+                                                       "minimum": lo, "maximum": hi}.items() if v is not None}
+_STR = lambda desc: {"type": "string", "description": desc}
+_BOOL = lambda desc: {"type": "boolean", "description": desc}
+
 TOOLS = [
     T("current_time", "Get the current date, time, weekday, timezone and year from the user's PC clock. Always live. Call it if you need the exact date again in a long session, or to confirm how much time has passed.", {}),
-    T("read_file", "Read a file with line numbers. Use offset/limit to page through large files. Returns line->content so Edit context matches exactly. Args: path, offset (1-based), limit.", {"path": S_, "offset": S_, "limit": S_}, opt=("offset", "limit")),
-    T("list_dir", "List a directory", {"path": S_}),
-    T("grep", "Search file CONTENTS for a pattern. Returns file:line:content. Use to find where a function or TODO lives. Args: pattern (regex), path, include e.g. *.py, context, head_limit.", {"pattern": S_, "path": S_, "include": S_, "context": S_, "head_limit": S_}, opt=("path", "include", "context", "head_limit")),
+    TS("read_file", "Read a file with line numbers. Use offset and limit to page through large files. Returns line-numbered content, so edits can match it exactly.", {"path": _STR("File path, absolute or relative to the workspace."), "offset": _INT("1-based line to start from.", 1), "limit": _INT("Maximum number of lines to return.", 1, 2000)}, ["path"]),
+    TS("list_dir", "List the entries of one directory (names, marked as dir or file). Use it to see what is in a folder; use glob to find files by pattern.", {"path": _STR("Directory to list: an absolute path, or one starting with ~/ or relative to the workspace. Use the real path, never a placeholder.")}, ["path"]),
+    TS("grep", "Search file CONTENTS for a regex. Returns file:line:content. Use it to find where a function, string or TODO appears.", {"pattern": _STR("Regular expression to search for."), "path": _STR("Directory or file to search in. Defaults to the workspace."), "include": _STR("Only search files matching this glob, for example *.py."), "context": _INT("Lines of context to show before and after each match.", 0, 10), "head_limit": _INT("Maximum number of matching lines to return.", 1, 500)}, ["pattern"]),
     T("search_files", "Deprecated alias for grep. Use grep instead.", {"pattern": S_, "dir": S_}),
-    T("glob", "Find FILES by pattern. Returns matching paths, sorted. Use to discover files - **/*.py, src/**/*.ts - instead of guessing paths. Args: pattern, path.", {"pattern": S_, "path": S_}, opt=("path",)),
+    TS("glob", "Find FILES by glob pattern, for example **/*.py or src/**/*.ts. Returns matching paths, sorted. Use it to discover files instead of guessing paths.", {"pattern": _STR("Glob pattern to match file paths against."), "path": _STR("Directory to search in. Defaults to the workspace.")}, ["pattern"]),
     T("remember", "Save one durable fact about the user to memory. Use for stable preferences, profile details, ongoing projects and corrections. Do not save passing details or secrets. Duplicates are ignored.", {"fact": S_, "category": S_}),
     T("update_memory", "Correct or replace an existing memory by id when a fact has changed", {"id": S_, "fact": S_}),
     T("search_memory", "Search all saved memories by keyword. Use it when the memory you need is not in the list you were given.", {"query": S_}),
@@ -209,7 +220,7 @@ TOOLS = [
     T("fetch_page", "Read a web page as text. Args: url. Use this for reading content. Only pass 'screenshot' if the user explicitly asks to see the page or a layout bug cannot be diagnosed from text. Screenshots are slow.",
       {"url": S_, "screenshot": S_}, opt=("screenshot",)),
     T("render_page", "Render a page in a headless browser to check layout or debug a runtime error. Only call this when the user asks for a visual check or console/page errors need debugging. Use fetch_page to read a page.", {"url": S_, "html": S_, "width": S_, "height": S_, "full_page": S_, "wait_ms": S_, "filename": S_}, opt=("url", "html", "width", "height", "full_page", "wait_ms", "filename")),
-    T("write_file", "Create a NEW file. The content is written as plain text and the file opens in the side panel straight away. It refuses to overwrite an existing file: change existing files with apply_patch.", {"path": S_, "content": S_}, True),
+    TS("write_file", "Create a NEW file with the given content. Refuses to overwrite an existing file; change existing files with apply_patch.", {"path": _STR("Path of the new file."), "content": _STR("Full text of the file.")}, ["path", "content"], True),
     T("apply_patch", "Edit files by applying a patch. This is the ONLY way to change a file that already exists. "
        "Format:\n*** Begin Patch\n*** Update File: <path>\n@@ optional line copied from above the change\n context line (starts with a space)\n-removed line\n+added line\n*** Add File: <path>\n+every line of the new file\n*** Delete File: <path>\n*** End Patch\n"
        "Copy context lines exactly from the file, so read it first; give 2 or 3 lines of context around each change. One patch may touch several files and several hunks. "
@@ -235,8 +246,8 @@ TOOLS = [
        "Only publish a plan when there is actual work to track - do not plan out a simple answer or a greeting.", {"steps": S_, "current": S_, "note": S_, "status": S_}, opt=("current", "note", "status")),
     T("rename_chat", "Rename the current chat. Call this once, early in a new chat, as soon as the topic is clear, before or alongside your first reply.", {"title": S_}),
     T("knowledge_search", "Search the local Vimpel knowledge base. Returns matching passages with source names and chunk references.", {"query": S_}, opt=("collection",)),
-    T("edit", "Edit ONE file by exact string replacement. Workhorse for small changes. old_string must match EXACTLY and appear exactly once unless replace_all=true. Read file first. Returns diff. Args: file_path, old_string, new_string, replace_all=true/false.", {"file_path": S_, "old_string": S_, "new_string": S_, "replace_all": S_}, True, opt=("replace_all",)),
-    T("multi_edit", "Several edits to ONE file, atomic. If any old_string fails, NOTHING writes. Args: file_path, edits = JSON array string of {old_string, new_string}.", {"file_path": S_, "edits": S_}, True),
+    TS("edit", "Edit ONE file by exact string replacement. old_string must match the file exactly and occur once, unless replace_all is true. Read the file first.", {"file_path": _STR("File to edit."), "old_string": _STR("Exact text to replace, including whitespace."), "new_string": _STR("Text that replaces old_string."), "replace_all": _BOOL("Replace every occurrence instead of requiring exactly one. Default false.")}, ["file_path", "old_string", "new_string"], True),
+    TS("multi_edit", "Several exact-string edits to ONE file, applied atomically: if any edit fails, nothing is written.", {"file_path": _STR("File to edit."), "edits": {"type": "array", "description": "Edits to apply in order.", "items": {"type": "object", "properties": {"old_string": _STR("Exact text to replace."), "new_string": _STR("Replacement text."), "replace_all": _BOOL("Replace every occurrence. Default false.")}, "required": ["old_string", "new_string"]}}}, ["file_path", "edits"], True),
     T("bash", "Run a shell command. description is REQUIRED (3-10 words, shown in UI). Returns exit code, duration, stdout/stderr. Use for tests, builds, git. Args: command, description, timeout, run_in_background=true/false.", {"command": S_, "description": S_, "timeout": S_, "run_in_background": S_}, True, opt=("timeout", "run_in_background", "description")),
     T("bash_output", "Poll a background bash job from bash run_in_background=true. Args: job_id.", {"job_id": S_}),
     T("todo_write", "Manage task list. Call FIRST for multi-step tasks, then after each step. Exactly ONE in_progress. Args: todos = JSON array string of {content, status: pending/in_progress/completed, priority}.", {"todos": S_}),
@@ -298,10 +309,67 @@ def register_handler(name):
     return decorator
 
 
+FILE_ARG_KEYS = ("path", "file_path", "dir")
+FILE_TOOLS = {"read_file", "list_dir", "grep", "glob", "search_files", "edit", "multi_edit", "write_file", "apply_patch"}
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.M)
+
+
+def _outside_workspace(name, args, d):
+    """The first path a file tool would reach outside this chat's workspace, or None.
+    Only applies while Non-workspace access is off (Permissions & safety in /settings)."""
+    try:
+        cfg = P.cfg()
+    except Exception:
+        return None
+    if cfg.get("non_workspace_access", True) is not False:
+        return None
+    ws = os.path.realpath(_workspace(d))
+    raws = [str(args.get(k) or "") for k in FILE_ARG_KEYS]
+    if name == "apply_patch":
+        raws += _PATCH_FILE_RE.findall(str(args.get("patch") or ""))
+    for raw in raws:
+        raw = raw.strip()
+        if not raw:
+            continue
+        p = _expand(raw)
+        if not os.path.isabs(p):
+            p = os.path.join(ws, p)
+        real = os.path.realpath(p)
+        if real != ws and not real.startswith(ws + os.sep):
+            return raw
+    return None
+
+
+def _sandbox_cmd(cmd, shell, cwd, sid):
+    """With Sandbox mode on (Linux, bubblewrap): read everywhere, write only the workspace.
+    Returns the command to run and whether it runs through a shell. Raises if the sandbox cannot start."""
+    try:
+        on = bool(P.cfg().get("sandbox"))
+    except Exception:
+        on = False
+    if not on:
+        return cmd, shell
+    if os.name == "nt" or sys.platform == "darwin":
+        raise RuntimeError("sandbox mode works on Linux only; turn it off in /settings to run commands here")
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise RuntimeError("sandbox mode is on but bubblewrap (bwrap) is not installed")
+    ws = os.path.realpath(C.workspace_dir(sid))
+    inner = cmd if isinstance(cmd, str) else " ".join(shlex.quote(x) for x in cmd)
+    argv = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--bind", ws, ws, "--chdir", cwd or ws, "--die-with-parent", "--", "/bin/sh", "-c", inner]
+    return argv, False
+
+
 def execute_tool(name, args, d):
     handler = TOOL_HANDLERS.get(name)
     if not handler:
         return f"unknown tool: {name}"
+    if name in FILE_TOOLS:
+        outside = _outside_workspace(name, args or {}, d)
+        if outside:
+            return (f"error: {outside} is outside this chat's workspace folder, and non-workspace access is off. "
+                    "Ask the user to turn it on under Permissions & safety in /settings, or work inside the workspace.")
     try:
         return handler(args or {}, d)
     except ToolStopped:
@@ -1025,6 +1093,7 @@ def _run_group(cmd, timeout, cwd=None, shell=False, stop_event=None, sid=None):
     with no stop check, so stop during bash/run_shell did nothing until
     the command finished or timed out.
     """
+    cmd, shell = _sandbox_cmd(cmd, shell, cwd, sid)
     kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     proc = subprocess.Popen(cmd, shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, cwd=cwd, **kw)
@@ -1040,16 +1109,18 @@ def _run_group(cmd, timeout, cwd=None, shell=False, stop_event=None, sid=None):
         t.start()
         deadline = time.monotonic() + max(1, timeout)
         while t.is_alive():
-            t.join(timeout=0.25)
+            # 50ms poll: a stop is noticed within a tick, not a quarter second later
+            t.join(timeout=0.05)
             if not t.is_alive():
                 break
             if stop_event is not None and stop_event.is_set():
                 _kill_tree(proc)
-                t.join(timeout=5)
+                # the tree is dead within a moment; don't sit on the pipe reader for 5s
+                t.join(timeout=1)
                 raise ToolStopped("stopped by user")
             if time.monotonic() >= deadline:
                 _kill_tree(proc)
-                t.join(timeout=5)
+                t.join(timeout=1)
                 return None, (box.get("out") or "") if isinstance(box.get("out"), str) else "", (box.get("err") or "") if isinstance(box.get("err"), str) else "", True
         if "exc" in box:
             raise box["exc"]
@@ -1408,7 +1479,7 @@ def handle_ui_append_css(args, d):
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
-def _run_stoppable(fn, stop_event, poll=0.25):
+def _run_stoppable(fn, stop_event, poll=0.05):
     """Run fn() in a background thread; return its result, but notice a stop within `poll`
     seconds instead of waiting for fn's own timeout. web_search and render_page can otherwise
     run past a minute (chained provider fallbacks, a 25s Playwright goto) with no way to
@@ -1711,7 +1782,7 @@ def handle_get_calendar_events(args, d):
                 start_str = start_dt.strftime("%a %b %d, %I:%M %p")
             else:
                 start_str = f"{start_time} (all day)"
-        except:
+        except (ValueError, TypeError):
             start_str = start_time
         
         description = event.get("description", "")

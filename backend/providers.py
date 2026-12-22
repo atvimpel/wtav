@@ -330,6 +330,16 @@ def _urlopen_stoppable(req, timeout):
     return box["r"]
 
 
+def _sleep_stoppable(secs):
+    """Back off between retries, but wake at once if the user pressed stop."""
+    ev = getattr(_TL, "stop_event", None)
+    if ev is None:
+        time.sleep(secs)
+        return
+    if ev.wait(secs):
+        raise Stopped("stopped by user")
+
+
 def _connect(url, data, h, timeout=None):
     """Open the request, retrying connection failures and 429/5xx. Returns the response."""
     timeout = timeout or CONNECT_TIMEOUT
@@ -342,13 +352,13 @@ def _connect(url, data, h, timeout=None):
             detail = e.read().decode("utf-8", "replace")[:500]
             if e.code in (429, 500, 502, 503, 504) and attempt < CONNECT_RETRIES:
                 attempt += 1
-                time.sleep(min(2 ** attempt, 2))
+                _sleep_stoppable(min(2 ** attempt, 4))
                 continue
             raise RuntimeError(f"HTTP {e.code}: {detail}")
         except OSError as e:
             if attempt < CONNECT_RETRIES:
                 attempt += 1
-                time.sleep(2 ** attempt)
+                _sleep_stoppable(min(2 ** attempt, 4))
                 continue
             raise RuntimeError(f"connection failed: {getattr(e, 'reason', e)}")
 
@@ -602,6 +612,21 @@ def _openai_calls(tc):
     return calls
 
 
+def _strict_schema(node):
+    """Copy a JSON schema with additionalProperties: false on every object, as strict tool use requires."""
+    if isinstance(node, dict):
+        out = {k: _strict_schema(v) for k, v in node.items()}
+        if out.get("type") == "object":
+            out.setdefault("additionalProperties", False)
+        return out
+    if isinstance(node, list):
+        return [_strict_schema(v) for v in node]
+    return node
+
+
+STRICT_TOOLS = C.E("ANTHROPIC_STRICT_TOOLS", "1") == "1"
+
+
 def anthropic_call(b, system, msgs, emit, use_tools=True):
     m = []
     for x in msgs:
@@ -635,7 +660,10 @@ def anthropic_call(b, system, msgs, emit, use_tools=True):
     if use_tools:
         from backend import tools as T
         _tl = _tools()
-        body["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
+        # strict: true makes the model's tool input follow the schema (required args present, right types).
+        # it is what stops a call going out with its path missing or a placeholder in place of a value.
+        body["tools"] = [({"name": t["name"], "description": t["description"], "input_schema": _strict_schema(t["parameters"]),
+                           **({"strict": True} if STRICT_TOOLS else {})})
                          for t in _tl]
         if body["tools"]:
             body["tools"][-1] = {**body["tools"][-1], "cache_control": {"type": "ephemeral"}}

@@ -108,14 +108,16 @@ export const menuTone = (d: number, s: string): string => {
   if (d === 2) return `\x1b[2m${menuAccent()(s)}\x1b[22m`;
   return menuGrey()(s);
 };
-const MUTED = "\x1b[38;5;240m"; // one number to tune how dark the surrounding text is
-const dim = (s: string) => `${MUTED}${s}\x1b[39m`;
+const MUTED = "38;5;240"; // the terminal scheme's dim grey; the other schemes bring their own
+const dim = (s: string) => terminalInk(darkPalette().dim === "dim" ? MUTED : darkPalette().dim)(s);
+const plainInk = (s: string) => terminalInk(darkPalette().text)(s);
 
 export class Composer implements Component, Focusable {
   focused = false;
   onSubmit?: (text: string) => void | Promise<void>;
   // ctrl+enter: pull the first queued message into the reply that is running
   onCtrlEnter?: () => void | Promise<void>;
+  onPaste?: (text: string) => string;
 
   private text = "";
   private cursor = 0;
@@ -258,7 +260,8 @@ export class Composer implements Component, Focusable {
 
   private insertPaste(t: string) {
     if (this.overlay) return;
-    const clean = t.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    let clean = t.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+    if (this.onPaste && clean) clean = this.onPaste(clean);
     if (clean) this.insert(clean);
   }
 
@@ -405,7 +408,7 @@ export class Composer implements Component, Focusable {
       input.push(bar + promptMark + shown);
     } else {
       visible.forEach((r, i) => {
-        const body = this.focused && winStart + i === row ? withCursor(r.text, col) : r.text;
+        const body = plainInk(this.focused && winStart + i === row ? withCursor(r.text, col) : r.text);
         const mark = winStart + i === 0 ? promptMark : "  ";
         input.push(bar + mark + body);
       });

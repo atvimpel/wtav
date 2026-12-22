@@ -1,10 +1,20 @@
 // tool argument and result summarizers for compact tool cards
 
+// collapse any newlines or tabs so a value can never break the card's row in the terminal
+const oneLine = (s: unknown): string =>
+  String(s ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+
+// every summary goes through toolArgSummary, so no raw newline reaches the terminal
 export function toolArgSummary(name: string, args: Record<string, unknown>): string {
+  return oneLine(toolArgSummaryRaw(name, args));
+}
+
+function toolArgSummaryRaw(name: string, args: Record<string, unknown>): string {
   const n = name.toLowerCase().replace(/^.*[.:/]/, "");
   
-  // read_file, read_library
-  if (n === "read_file" || n === "read_library") {
+  // list_dir had no branch of its own and fell through to the first-string fallback
+  // read_file, read_library, list_dir
+  if (n === "read_file" || n === "read_library" || n === "list_dir") {
     return String(args.path || args.id || "");
   }
   

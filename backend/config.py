@@ -232,10 +232,16 @@ def load_strict(p, d):
 
 
 def save(p, o):
-    tmp = f"{p}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(o, f, indent=1)
-    os.replace(tmp, p)
+    # unique tmp per write: a fixed "<p>.tmp" let two concurrent saves clobber each other
+    tmp = f"{p}.{os.getpid()}-{time.monotonic_ns()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(o, f, indent=1)
+        os.replace(tmp, p)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
 
 
 ms = lambda: int(time.time() * 1000)
@@ -258,7 +264,7 @@ INSTRUCTIONS_PATH = PROJECT_ROOT + "/system_instructions.txt"
 def system_prompt():
     """Return the system prompt: prefer system_instructions.txt, then SYSTEM_PROMPT env var."""
     try:
-        with open(INSTRUCTIONS_PATH, "r") as f:
+        with open(INSTRUCTIONS_PATH, "r", encoding="utf-8") as f:
             content = f.read().strip()
             if content:
                 return content

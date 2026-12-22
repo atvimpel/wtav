@@ -23,6 +23,7 @@ from backend import config as C
 SEARCH_TIMEOUT = float(C.E("SEARCH_TIMEOUT", "10"))
 FETCH_TIMEOUT = float(C.E("FETCH_TIMEOUT", "10"))
 SEARCH_CACHE_TTL = float(C.E("SEARCH_CACHE_TTL", "300"))
+HTTP_MAX_BYTES = int(float(C.E("HTTP_MAX_MB", "5")) * 1024 * 1024)
 _FETCH_CACHE = {}
 _FETCH_LOCK = threading.Lock()
 
@@ -50,7 +51,8 @@ def _http(url, headers=None, data=None, method="GET", timeout=None):
     h.update(headers or {})
     req = urllib.request.Request(url, data=data, headers=h, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+        # cap the body: an unbounded read of a huge page would sit in memory
+        return r.read(HTTP_MAX_BYTES).decode("utf-8", "replace")
 
 def _json(url, headers=None, data=None, method="GET", timeout=None):
     timeout = SEARCH_TIMEOUT if timeout is None else timeout
@@ -119,7 +121,8 @@ def _searxng_one(base, q, n):
     return out
 
 def search_searxng_public(q, n):
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    ex = ThreadPoolExecutor(max_workers=3)
+    try:
         futs = [ex.submit(_searxng_one, base, q, n) for base in PUBLIC_SEARXNG[:3]]
         for fut in as_completed(futs):
             try:
@@ -128,6 +131,9 @@ def search_searxng_public(q, n):
                 continue
             if hits:
                 return hits
+    finally:
+        # don't wait for slow hosts once an answer is in hand
+        ex.shutdown(wait=False, cancel_futures=True)
     return []
 
 SEARCHERS = {"brave": search_brave, "tavily": search_tavily, "searxng": search_searxng, "ddg": search_ddg, "wiki": search_wiki}
@@ -221,6 +227,8 @@ def fetch_page(url, limit=8000):
     u = (url or "").strip()
     if not u:
         raise ValueError("url is required")
+    if u.lower().startswith("file://") and C.E("FETCH_ALLOW_FILE", "0") != "1":
+        raise ValueError("file:// URLs are off; set FETCH_ALLOW_FILE=1 to allow reading local files")
     backend = (os.environ.get("FETCH_BACKEND") or C.E("FETCH_BACKEND", "auto")).lower()
     _ck = ("fetch", u, limit, backend)
     _hit = _cache_get(_ck)

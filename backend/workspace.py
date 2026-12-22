@@ -56,12 +56,14 @@ def migrate_legacy():
             moved += _move(os.path.join(C.SD, fn), C.ws_session_path(sid))
 
     att_owner = {}
-    for sid in list_workspace_ids():
-        s = load_session(sid) or {}
-        for m in s.get("msgs", []):
-            for a in m.get("attachments") or []:
-                if isinstance(a, dict) and a.get("id"):
-                    att_owner[a["id"]] = sid
+    if os.path.isdir(C.ATD):
+        # only read chats' transcripts when there are legacy attachments to place
+        for sid in list_workspace_ids():
+            s = load_session(sid) or {}
+            for m in s.get("msgs", []):
+                for a in m.get("attachments") or []:
+                    if isinstance(a, dict) and a.get("id"):
+                        att_owner[a["id"]] = sid
 
     if os.path.isdir(C.ATD):
         for fn in os.listdir(C.ATD):

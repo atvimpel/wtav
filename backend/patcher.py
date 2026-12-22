@@ -113,6 +113,8 @@ def parse(text):
 
 
 def _split(text):
+    if not text:
+        return {"lines": [], "nl": False, "crlf": False}
     crlf = "\r\n" in text
     text = text.replace("\r\n", "\n")
     nl = text.endswith("\n")
@@ -214,6 +216,13 @@ def _count(old, new):
     return plus, minus
 
 
+def _hunk_counts(op):
+    """Lines added and removed, as the hunks say. Costs O(patch), not O(file)."""
+    plus = sum(1 for h in op["hunks"] for t, _ in h["lines"] if t == "+")
+    minus = sum(1 for h in op["hunks"] for t, _ in h["lines"] if t == "-")
+    return plus, minus
+
+
 def plan(ops, resolve, read):
     """Validate every operation and compute the result, without writing anything.
 
@@ -255,7 +264,7 @@ def plan(ops, resolve, read):
             before = list(state["lines"])
             state = {"lines": list(before), "nl": state["nl"], "crlf": state["crlf"]}
             _apply_hunks(state, op, rel)
-            plus, minus = _count(before, state["lines"])
+            plus, minus = _hunk_counts(op)
             virtual[p] = state
             summary.append({"path": rel, "kind": "updated", "plus": plus, "minus": minus})
 

@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { menuTone, type Overlay } from "./composer.ts";
 import { titleLine, hintLine, cyan, dim } from "./style.ts";
-import { darkPalette, terminalInk } from "./theme.ts";
+import { CFG, darkPalette, terminalInk } from "./theme.ts";
 import { RAIL, railRow } from "./layout.ts";
 
 const ROWS = 5;
@@ -19,8 +19,8 @@ const oneLine = (s: string | undefined): string | undefined =>
 const clean = (items: SelectItem[]): SelectItem[] =>
   items.map((i) => ({ ...i, label: oneLine(i.label) ?? "", description: oneLine(i.description) }));
 
-const red = terminalInk(darkPalette().error);
-const band = (s: string) => `\x1b[48;5;236m${s}\x1b[49m`;
+// read on each call, so the error colour follows the scheme picked in /settings
+const red = (s: string) => terminalInk(darkPalette().error)(s);
 
 const fill = (s: string, width: number) => s + " ".repeat(Math.max(0, width - visibleWidth(s)));
 
@@ -200,7 +200,7 @@ export function openPicker(opts: {
     openCount--;
     opts.above.setOverlay(null);
     opts.onClose();
-    opts.tui.requestRender(true);
+    opts.tui.requestRender(CFG.scrolling === "app");
   };
 
   picker.onPick = (item) => {
@@ -210,7 +210,7 @@ export function openPicker(opts: {
   picker.onClose = close;
 
   opts.above.setOverlay(picker);
-  opts.tui.requestRender(true);
+  opts.tui.requestRender(CFG.scrolling === "app");
 
   return {
     setItems(items: SelectItem[]) {

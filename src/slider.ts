@@ -5,11 +5,11 @@ import {
 import type { Overlay } from "./composer.ts";
 import { cyan, bold, dim } from "./style.ts";
 import { RAIL } from "./layout.ts";
+import { animClock, animMs, hotStops, chargedStops } from "./theme.ts";
 
 export type SlideMode = "full" | "fast";
 export const MOTION: SlideMode = "full";
 
-const HOT: [number, number, number][] = [[242, 54, 37], [255, 154, 60], [255, 209, 102]];
 const SHIMMER_MS = 90;
 
 // hypercode unlocks after a real hold on right at the top normal stop:
@@ -35,6 +35,7 @@ const STOPS = [1, 15, 29, 43, 57];
 const rgb = (s: string, c: [number, number, number]) => `\x1b[38;2;${c[0]};${c[1]};${c[2]}m${s}\x1b[39m`;
 
 export function hotAt(t: number): [number, number, number] {
+  const HOT = hotStops();
   const n = HOT.length;
   const x = ((t % 1) + 1) % 1 * n;
   const i = Math.floor(x);
@@ -49,11 +50,11 @@ export function hotAt(t: number): [number, number, number] {
 }
 
 // hypercode palette: charged mint to lime, easing back and forth so it pulses rather than cycles
-const CHARGED: [number, number, number][] = [[52, 211, 153], [190, 242, 100]];
 
 export function chargedAt(t: number): [number, number, number] {
   const x = ((t % 1) + 1) % 1;
   const k = x < 0.5 ? x * 2 : (1 - x) * 2;
+  const CHARGED = chargedStops();
   const a = CHARGED[0];
   const b = CHARGED[1];
   return [
@@ -64,7 +65,7 @@ export function chargedAt(t: number): [number, number, number] {
 }
 
 function shimmerLabel(label: string): string {
-  const phase = (Date.now() / 900) % 1;
+  const phase = (animClock() / 900) % 1;
   const chars = Array.from(label);
   return bold(chars.map((ch, k) => rgb(ch, chargedAt(phase - k * 0.06))).join(""));
 }
@@ -195,7 +196,7 @@ export class EffortSlider implements Overlay {
   private syncShimmer(): void {
     const want = (this.isHot(this.level) || this.run !== null) && !!this.redraw;
     if (want && !this.timer) {
-      this.timer = setInterval(() => this.tick(), SHIMMER_MS);
+      this.timer = setInterval(() => this.tick(), animMs(SHIMMER_MS));
       (this.timer as any).unref?.();
     } else if (!want && this.timer) {
       clearInterval(this.timer);

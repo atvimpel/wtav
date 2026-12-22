@@ -35,7 +35,9 @@ function clampCur(c: number, n: number): number {
 }
 
 const sgr = (open: number, close: number) => (s: string) => `\x1b[${open}m${s}\x1b[${close}m`;
-const green = terminalInk(darkPalette().success), red = terminalInk(darkPalette().error);
+// read on each call, so the colours follow the scheme picked in /settings
+const green = (s: string) => terminalInk(darkPalette().success)(s);
+const red = (s: string) => terminalInk(darkPalette().error)(s);
 const bold2 = sgr(1, 22), dim = sgr(2, 22);
 
 const BASE = process.env.OC_URL || "http://127.0.0.1:8800";
@@ -97,7 +99,7 @@ export class PlanBar implements Component {
       lines.push(truncateToWidth(`${RAIL_CHILD}${glyph} ${num} ${body}`, width));
     });
     if (p.note) lines.push(truncateToWidth(RAIL_CHILD + dim(p.note), width));
-    lines.push(truncateToWidth(railRow(RAIL.line, hintLine(["/plan next", "edit", "clear"], width)), width));
+    lines.push(truncateToWidth(railRow(RAIL.line, hintLine(["/progress next", "edit", "clear"], width)), width));
     return lines;
   }
 

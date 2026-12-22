@@ -221,3 +221,17 @@ export async function waitForStop(sid: string, timeoutMs = 15000): Promise<boole
   return false;
 }
 
+export interface AttMeta {
+  id: string; name: string; mime: string; ext: string; kind: "image" | "pdf"; size: number;
+}
+
+export async function uploadAttachment(sid: string, name: string, mime: string, bytes: Buffer): Promise<AttMeta> {
+  const res = await fetch(`${BASE}/api/attach`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sid, name, mime, data: `data:${mime};base64,${bytes.toString("base64")}` }),
+  });
+  const body = (await res.json().catch(() => ({}))) as AttMeta & { error?: string };
+  if (!res.ok || body.error) throw new Error(body.error || `upload failed: HTTP ${res.status}`);
+  return body;
+}
