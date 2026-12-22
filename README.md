@@ -38,6 +38,59 @@ vimpel server status
 vimpel server logs
 ```
 
+## commands
+
+| command | what it does |
+|---------|-------------|
+| `./install.sh` | install to `~/.local` (keeps your data) |
+| `./install.sh --uninstall` | remove the app, keep data |
+| `./install.sh --purge` | remove app and all data |
+| `./install.sh --prefix DIR` | install somewhere other than `~/.local/share/vimpel` |
+| `vimpel` | open the terminal UI (same as `wtav`) |
+| `vimpel server start\|stop\|restart\|status\|logs` | manage the backend service |
+| `npm run dev:server` | run the Python backend for development |
+| `npm run dev:tui` | run the TUI for development |
+| `python backend/server.py [--port 8800] [--selftest]` | run the server directly (stdlib only) |
+| `bunx tsc --noEmit` | typecheck the frontend |
+
+## slash commands
+
+type `/` in the composer to open the menu. here is every listed command:
+
+| command | what it does |
+|---------|-------------|
+| `/new` | fresh chat, fresh start |
+| `/incognito` | secret chat, not saved anywhere |
+| `/sessions` | dig up an old chat |
+| `/history` | pick an old prompt, tweak it, send it again |
+| `/find <text>` | hunt for text in this chat |
+| `/again` | say the last thing again |
+| `/stop` | hit the brakes on this reply |
+| `/queue` | see or clear what's waiting its turn |
+| `/aside` | quick side question, won't clutter this chat |
+| `/shell <command>` | run a shell command here, show me the output |
+| `/image` | attach a picture: `/image <path>`, `/image drop <n>`, `/image clear` |
+| `/model` | pick who answers next |
+| `/agent` | start a chat with an agent: `/agent <name>`, `/agent add <name>`, `/agent default <name>` |
+| `/tuning` | how hard i think, and how fast i go (`off|low|medium|high|hypercode|0-4`) |
+| `/settings` | the on/off bits: what shows, and how |
+| `/depth` | tool detail for this chat: hide, show or expand |
+| `/thinking` | show or hide my brain noises |
+| `/progress` | the plan: next, finish, edit, clear |
+| `/approvals` | ask before each tool runs, or just let it rip |
+| `/output` | expand or squish tool output |
+| `/scroll` | switch between terminal scrolling and the app's own viewport |
+| `/copy` | grab the last code block |
+| `/copy-reply` | grab my last reply |
+| `/context` | what's stuffed in my context window |
+| `/stats` | tokens and prompts per day |
+| `/insights` | usage limits: 5-hour window, the week, this chat |
+| `/level` | how much insight to show: glance, steady, deep, full, off |
+| `/reset-insights` | wipe insights for 5h, week, session, or all |
+| `/help` | what i can do, the full list |
+| `/exit` | bye for now, vimpel out |
+| `/quit` | bye for now, vimpel out |
+
 ## development
 
 ```bash
