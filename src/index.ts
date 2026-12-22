@@ -6,8 +6,8 @@ import {
   type Component,
   type SelectItem,
 } from "@earendil-works/pi-tui";
-import { RAIL, railGap } from "./layout.ts";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { RAIL, RAIL_GUTTER, railGap } from "./layout.ts";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { ContextOverlay } from "./context-overlay.ts";
@@ -28,7 +28,7 @@ import { EffortBoltPanel, chargedAt } from "./slider.ts";
 import { Questionnaire, parseAsk, type AskQuestion } from "./questionnaire.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { ocAwayDigest, ocSeenRead, ocSeenWrite } from "./receipt.ts";
-import { PlanBar, normalizePlan, postPlan } from "./plan.ts";
+import { PlanBar, postPlan } from "./plan.ts";
 import { approvalFromEvent, postApprove, type ApprovalRequest } from "./permissions.ts";
 import { createUsageStore, usageFile, TIERS } from "./usage.ts";
 import { recordPrompt, recordTokens, renderStats } from "./stats.ts";
@@ -73,8 +73,34 @@ function copyOSC52(text: string) {
   process.stdout.write(`\x1b]52;c;${b64}\x07`);
 }
 
+const DATA_DIR = process.env.VIMPEL_DATA_DIR || process.env.PCCHAT_DATA || process.env.PCCHAT_DIR || join(homedir(), ".pcchat");
+const CRASH_LOG = join(DATA_DIR, "crash.log");
+function writeCrashLog(kind: string, err: unknown) {
+  try {
+    mkdirSync(DATA_DIR, { recursive: true });
+    const detail = err instanceof Error ? (err.stack || err.message) : String(err);
+    const dims = `${process.stdout.columns ?? "?"}x${process.stdout.rows ?? "?"}`;
+    appendFileSync(
+      CRASH_LOG,
+      `\n=== ${new Date().toISOString()} [${kind}] pid=${process.pid} tty=${dims} ===\n${detail}\n`,
+      "utf8",
+    );
+  } catch {}
+}
+
 const terminal = new ProcessTerminal();
 const tui = new TuiMainScreen(terminal);
+// Send pi-tui render-overflow crash dumps to the persistent data dir instead of /tmp.
+(tui as unknown as { logDirectory?: string }).logDirectory = DATA_DIR;
+process.on("uncaughtException", (err) => {
+  writeCrashLog("uncaughtException", err);
+  try { tui.stop(); } catch {}
+  try { process.stderr.write(`vimpel crashed — log saved to ${CRASH_LOG}\n${err?.stack || err}\n`); } catch {}
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  writeCrashLog("unhandledRejection", reason);
+});
 // a full redraw clears the screen, which wipes what is above the app when the terminal keeps no scrollback. in terminal
 // scrolling mode the app redraws only what changed; the app's own viewport can still force a full redraw
 const redraw = () => tui.requestRender(CFG.scrolling === "app");
@@ -133,11 +159,47 @@ class OcChatBarStrip implements Component {
   render(width: number): string[] {
     const lines = chatBarChips.render(width).filter((l) => visibleWidth(l) > 0);
     if (!lines.length) return [];
-    return lines.map((l) => truncateToWidth(ocStripLeadingPadding(l), width));
+    return lines.map((l) => {
+      // keep the leading padding: it is the rail inset (receipt lines are
+      // " " + corner), and stripping it shifted this strip, and the toast
+      // under it, one column left of the composer rail above
+      const line = truncateToWidth(l, width);
+      // a toast sits under this strip as the last branch of the same rail,
+      // so the corner here becomes a tee while one is showing
+      return view.toastManager.current ? line.replace(RAIL.foot, "┣━") : line;
+    });
   }
   invalidate() { chatBarChips.invalidate?.(); }
 }
 const chatBarChipsStrip = new OcChatBarStrip();
+class OcToastStrip implements Component {
+  // toasts live at the very bottom, directly under the composer bar, as part
+  // of the same connected block, on the same rail inset as the receipt
+  // (" " + corner), instead of floating in the transcript.
+  render(width: number): string[] {
+    const lines = view.toastBar.render(width).filter((l) => visibleWidth(l) > 0);
+    if (!lines.length) return [];
+    // align the toast's corner under the composer rail's corner, measured
+    // from the chips strip as rendered, so the two form one tree:
+    //   ├─ 20:39 · think mid · ...
+    //   └─ + model: ...
+    const chips = chatBarChips.render(width).map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
+    // same indent as the composer foot above, then the receipt's last-child
+    // lead (RAIL.last): " " + "└─" + " " + text, exactly rail(text, "last")
+    let indent = RAIL_GUTTER;
+    for (const l of chips) {
+      const m = /^(\s*)\S/.exec(l);
+      if (m) { indent = m[1]; break; }
+    }
+    return lines.map((l, i) => {
+      const branch = i === 0 ? `${RAIL.last} ` : " ".repeat(RAIL.last.length + 1);
+      const line = l.replace(/^((?:\x1b\[[0-9;]*m)*)\s*[⊢├└┤│╰╠┗┣][─━\s]*/, `$1${indent}${branch}`);
+      return truncateToWidth(line, width);
+    });
+  }
+  invalidate() { view.toastBar.invalidate?.(); }
+}
+const toastStrip = new OcToastStrip();
 class OcComposerGap implements Component {
   // the gap above the composer is part of the rail, not a blank row that cuts it
   render(_width: number): string[] { return [railGap()]; }
@@ -180,7 +242,7 @@ const ocScrollableChat = new OcScrollableChat();
 // the chat gets whatever rows the components below it don't use, measured each frame,
 // so a growing composer, plan bar or picker shrinks the chat instead of covering it
 function ocBottomComponents(): Component[] {
-  return [view.toastBar, composerGap, planBar, queueBar, view.runStatus, editor, chatBarChipsStrip];
+  return [composerGap, planBar, queueBar, view.runStatus, editor, chatBarChipsStrip, toastStrip];
 }
 function ocAvailableRows(width: number): number {
   const rows = process.stdout.rows || (terminal as unknown as { height?: number }).height || 24;
@@ -319,6 +381,14 @@ editor.onPaste = (text: string) => {
 
 const approvalQueue: ApprovalRequest[] = [];
 let approvalOpen = false;
+// switching chats takes the old chat's pending work with it: an approval or a question
+// left over from the previous chat must not pop up in the new one
+function clearSessionState(): void {
+  approvalQueue.length = 0;
+  approvalOpen = false;
+  pendingAsk = null;
+  editor.setOverlay(null);
+}
 function showNextApproval() {
   if (approvalOpen || !approvalQueue.length) return;
   const a = approvalQueue.shift()!;
@@ -348,7 +418,11 @@ function showNextApproval() {
   });
 }
 function setPlan(p: unknown) {
-  planBar.set(p);
+  // the plan comes either as the plan itself or wrapped in its event
+  const plan = p && typeof p === "object" && "plan" in (p as Record<string, unknown>)
+    ? (p as Record<string, unknown>).plan
+    : p;
+  planBar.set(plan);
   tui.requestRender();
 }
 async function planAction(action: "next" | "finish" | "clear" | "edit", extra: { steps?: string[] } = {}) {
@@ -364,6 +438,13 @@ let incognito = false;
 const incognitoIds = new Set<string>();
 let busy = false;
 let lastPrompt = "";
+// the text of our own last message: the bus echoes it back, and that echo is not a
+// message from another device
+let lastOwnEcho = "";
+// the request of the run that is going, so /stop can abort it
+let runAbort: AbortController | null = null;
+// set while /again resubmits the last prompt, so the retry does not double the history
+let retrying = false;
 let model: string | null = null;
 let modelLabel = "default";
 let modelListCache: ModelList | null = null;
@@ -407,7 +488,6 @@ let bolt: Bolt = "off";
 // every conversation starts with the default agent; another agent is picked by starting a new chat with it.
 // the default is AGENT_DEFAULT if set, else the one saved by /agent default, else "default"
 const AGENTS_ROOT = process.env.AGENTS_ROOT || join(homedir(), "agents");
-const DATA_DIR = process.env.VIMPEL_DATA_DIR || process.env.PCCHAT_DATA || process.env.PCCHAT_DIR || join(homedir(), ".pcchat");
 const DEFAULT_FILE = join(DATA_DIR, "default_agent");
 function readDefaultAgent(): string {
   const env = (process.env.AGENT_DEFAULT || "").trim();
@@ -462,6 +542,7 @@ function startNewChat(name: string): void {
   view.setAgent(agent);
   showAgentInBar = true;
   sid = newSid(); view.setSessionId(sid);
+  clearSessionState();
   view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
   setPlan(null);
   view.setVerbose(VERBOSE_FROM_TOOLS[CFG.toolCalls] ?? "on");
@@ -679,13 +760,13 @@ if (process.stdin.isTTY) {
 }
 
 tui.addChild(ocScrollableChat);
-tui.addChild(view.toastBar);
 tui.addChild(composerGap);
 tui.addChild(planBar);
 tui.addChild(queueBar);
 tui.addChild(view.runStatus);
 tui.addChild(editor);
 tui.addChild(chatBarChipsStrip);
+tui.addChild(toastStrip);
 tui.setFocus(editor);
 
 view.status.setMode("IDLE");
@@ -815,40 +896,75 @@ function openChanges() {
   });
 }
 
-// esc stops a reply only on a double press: the first esc arms it, the second within the window stops.
-// any other key disarms it, so a stray esc never stops a run by itself.
-const ESC_STOP_WINDOW_MS = 1000;
-let escArmedAt = 0;
+// esc stops a reply only when held: terminals repeat a held key, so the
+// stop fires once Esc repeats have been sustained for ESC_HOLD_MS. a tap,
+// or a double-tap, never spans that long with enough repeats, so a stray
+// esc (closing a menu, cancelling an edit) can't stop a run by itself.
+const ESC_HOLD_MS = 450;      // how long the repeats must span
+const ESC_HOLD_GAP_MS = 900;  // a longer silence than this ends the hold
+let escHeldSince = 0;
+let escLastAt = 0;
+let escRepeats = 0;
 let escArmTimer: ReturnType<typeof setTimeout> | null = null;
 function disarmEsc(): void {
-  escArmedAt = 0;
+  escHeldSince = 0;
+  escLastAt = 0;
+  escRepeats = 0;
   if (escArmTimer) { clearTimeout(escArmTimer); escArmTimer = null; }
+}
+// how many bare Esc presses are in this chunk. a fast double-press often
+// arrives coalesced as "\x1b\x1b" in ONE input event, and kitty-protocol
+// terminals send Esc as CSI 27 u instead of a bare byte: an exact
+// data === "\x1b" check misses both, which made double-esc do nothing.
+function escPresses(data: string): number {
+  // kitty event types: :1 press, :2 repeat, :3 release. a release is not a
+  // press, so strip those before flattening the rest to bare esc bytes.
+  const flat = data
+    .replace(/\x1b\[27(?:;\d+)?:3[u~]/g, "")
+    .replace(/\x1b\[27(?:;\d+(?::\d+)*)?[u~]/g, "\x1b");
+  return /^\x1b+$/.test(flat) ? flat.length : 0;
+}
+function isEscRelease(data: string): boolean {
+  return /\x1b\[27(?:;\d+)?:3[u~]/.test(data);
+}
+// terminal chatter that is not a keypress: mouse reports, focus in/out,
+// cursor-position and device-attribute replies, OSC replies, paste markers.
+// any of these used to disarm the first Esc, so moving the mouse between
+// presses silently cancelled the stop.
+function isTerminalNoise(data: string): boolean {
+  return /^\x1b\[</.test(data) || /^\x1b\[[IO]$/.test(data)
+    || /^\x1b\[\d+;\d+R$/.test(data) || /^\x1b\[\?[\d;]*c$/.test(data)
+    || data.startsWith("\x1b]") || /^\x1b\[20[01]~$/.test(data);
 }
 
 tui.addInputListener((raw) => {
   const data = normalizeKey(raw);
-  if (data !== "\x1b") disarmEsc();
+  const escs = escPresses(data) || escPresses(raw);
+  if (isEscRelease(data) || isEscRelease(raw)) disarmEsc();
+  if (!escs && !isTerminalNoise(data) && !isTerminalNoise(raw)) disarmEsc();
   if (data === "\x1b[I") { focused = true; return {}; }
   if (data === "\x1b[O") { focused = false; return {}; }
   if (data === "\x03" || data === "\x04") quit();
-  if (data === "\x1b" && planEditing) { planEditing = false; editor.setText(""); view.showToast("plan edit cancelled"); tui.requestRender(); return {}; }
-  if (data === "\x1b" && editingPrompt !== null && !busy) { editingPrompt = null; editor.setText(""); view.showToast("edit cancelled"); tui.requestRender(); return {}; }
-  // esc closes an open menu first; it only stops the reply when nothing is open over the composer
-  if (data === "\x1b" && busy && !editor.overlayOpen && !editor.getText().startsWith("/")) {
+  if (escs && planEditing && !busy) { planEditing = false; editor.setText(""); view.showToast("plan edit cancelled"); tui.requestRender(); return {}; }
+  if (escs && editingPrompt !== null && !busy) { editingPrompt = null; editor.setText(""); view.showToast("edit cancelled"); tui.requestRender(); return {}; }
+  // holding esc stops the reply, full stop. no overlay/slash-text
+  // exclusions: the first press still closes any open menu (the composer
+  // sees it too), and keeping it held stops the run.
+  if (escs && busy) {
     const now = Date.now();
-    if (escArmedAt && now - escArmedAt <= ESC_STOP_WINDOW_MS) {
+    if (!escHeldSince || now - escLastAt > ESC_HOLD_GAP_MS) {
+      escHeldSince = now;
+      escRepeats = 0;
+      view.showToast("hold esc to stop");
+      tui.requestRender();
+    }
+    escLastAt = now;
+    escRepeats += escs;
+    if (escArmTimer) clearTimeout(escArmTimer);
+    escArmTimer = setTimeout(disarmEsc, ESC_HOLD_GAP_MS);
+    if (escRepeats >= 3 && now - escHeldSince >= ESC_HOLD_MS) {
       disarmEsc();
       stopActiveRun();
-    } else {
-      disarmEsc();
-      escArmedAt = now;
-      view.showToast("press esc again to stop");
-      escArmTimer = setTimeout(() => {
-        escArmedAt = 0;
-        escArmTimer = null;
-        tui.requestRender();
-      }, ESC_STOP_WINDOW_MS);
-      tui.requestRender();
     }
   }
   if (data === "\x14") { view.toggleThinking(); redraw(); }
@@ -1021,6 +1137,13 @@ function applyChatSettings(st?: Record<string, unknown>): void {
 }
 
 function replay(title: string, msgs: any[], opts: { quiet?: boolean; settings?: Record<string, unknown> } = {}) {
+  // the server's saved transcript can lag behind the messages already on screen (a run
+  // that has not been written to disk yet): a snapshot with fewer messages must not
+  // wipe what is there, so it is left alone
+  if (view.messageCount > 0 && msgs.length < view.messageCount && view.sessionId === sid) {
+    applyChatSettings(opts.settings);
+    return;
+  }
   view.reset();
   if (!incognito) {
     for (const m of msgs) {
@@ -1100,7 +1223,13 @@ function onBusEvent(ev: ChatEvent): void {
   if (ev.t === "snapshot") { void applySnapshot(ev); return; }
   if (ev.t === "hello") { if (ev.running && !busy) attachLive(sid); return; }
   if (ev.t === "resync") { attachLive(sid); return; }
-  if (ev.t === "echo") { if (!busy) void followRemote(ev); return; }
+  if (ev.t === "echo") {
+    // our own message comes back on the bus too: it is not a message from another device
+    const said = String(ev.msg?.text ?? (typeof ev.msg?.content === "string" ? ev.msg.content : "")).trim();
+    if (said && said === lastOwnEcho) return;
+    if (!busy) void followRemote(ev);
+    return;
+  }
   if (liveRemote) applyLiveEvent(ev);
 }
 
@@ -1140,6 +1269,7 @@ async function followRemote(echo?: ChatEvent): Promise<void> {
   let running = true;
   try {
     const s = await loadSession(sid);
+    if (busy) { liveReplay = false; return; }
     running = s.running !== false;
     replay("", s.msgs ?? [], { quiet: true, settings: s.settings });
     const users = (s.msgs ?? []).filter((m: any) => m.role === "user");
@@ -1151,6 +1281,8 @@ async function followRemote(echo?: ChatEvent): Promise<void> {
   if (!running) { for (const e of liveHeld.splice(0)) if (e.t !== "turn_end") applyLiveEvent(e); return; }
   liveRemote = true;
   busy = true;
+  stopRequested = false;
+  disarmEsc();
   refreshTitle();
   chatBarBusy = true;
   syncHotTimer();
@@ -1166,6 +1298,24 @@ function applyLiveEvent(ev: ChatEvent): void {
   if (ev.t === "echo" || ev.t === "snapshot" || ev.t === "hello") return;
   if (ev.t === "queue") { setQueue(ev.queue); return; }
   if (ev.t === "turn_end") { finishRemote(); return; }
+  if (ev.t === "ctx") {
+    const tokens = typeof ev.tokens === "number" ? ev.tokens : 0;
+    const window = typeof ev.window === "number" ? ev.window : 0;
+    if (tokens) {
+      view.status.setCtx(tokens, window, sid, view.run || "idle");
+      view.status.ctxTokens = tokens;
+    }
+    return;
+  }
+  if (ev.t === "usage") {
+    const out = typeof ev.out === "number" ? ev.out : 0;
+    const input = typeof ev.in === "number" ? ev.in : 0;
+    if (out || input) {
+      view.status.setUsage(out, input);
+      view.status.addUsage(out, input);
+    }
+    return;
+  }
   if (ev.t === "calls") {
     stats.tools += (ev.calls ?? []).length;
     for (const c of ev.calls ?? []) {
@@ -1185,6 +1335,8 @@ function applyLiveEvent(ev: ChatEvent): void {
 function finishRemote(): void {
   if (!liveRemote) return;
   liveRemote = false;
+  // the run is over, so a question it asked can now be answered
+  openPendingAsk();
   const fin = view.finish();
   lastDone = fin;
   busy = false;
@@ -1211,6 +1363,11 @@ function openChat(id: string, label: string): void {
   if (busy) return view.showToast("wait for the reply to finish first");
   sid = id;
   incognito = false;
+  // the previous chat's transcript goes now, not when the snapshot lands: until then the
+  // screen still shows the old chat under the new session id
+  view.reset();
+  setPlan(null);
+  clearSessionState();
   view.setSessionId(sid);
   liveLabel = label || "untitled";
   attachLive(sid);                  // the snapshot replays the transcript and announces it
@@ -1473,6 +1630,8 @@ function runCommand(full: string): void {
       if (busy) return view.showToast("wait for the reply to finish before retrying");
       if (!lastPrompt) return view.showToast("nothing to retry yet");
       view.showToast(lastDone?.isError ? "retrying the failed prompt" : "running the last prompt again");
+      // a retry repeats the prompt, it does not add a second copy of it to the history
+      retrying = true;
       void editor.onSubmit?.(lastPrompt);
       return;
     }
@@ -1511,6 +1670,7 @@ function runCommand(full: string): void {
       if (busy) return view.showToast("wait for the reply to finish before starting a new chat");
       incognito = true;
       sid = newSid(); incognitoIds.add(sid); view.setSessionId(sid);
+      clearSessionState();
       view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
       if (CFG.startScreen !== false) view.addBlock(ocGreeterBlock());
       view.showToast("incognito chat: not listed or kept in prompt history");
@@ -1565,7 +1725,7 @@ function runCommand(full: string): void {
       if (!arg) { openEffort(); return; }
       const parsed = parseEffort(arg);
       if (parsed == null) {
-        view.addSystem(`unknown effort "${arg}" — use /tuning, or /tuning <off|low|medium|high|hypercode|0-4>`);
+        view.addSystem(`unknown effort "${arg}" — use /tuning, or /tuning <off|low|medium|high|extra|0-4>`);
         return;
       }
       applyEffort(parsed, { persist: true, announce: true });
@@ -1591,7 +1751,7 @@ function runCommand(full: string): void {
       }
       const picked = names[scope];
       if (!picked) return view.addSystem(`unknown scope "${arg}" — use 5h, week, session or all`);
-      usage.reset(picked);
+      usage.reset(picked, sid);
       const what = { "5h": "the last five hours", week: "the week", session: "this chat's counts", all: "all insights" }[picked];
       view.showToast(`cleared ${what}`);
       showUsageOverlay();
@@ -1636,6 +1796,8 @@ function stopActiveRun(): void {
   if (stopRequested) return;
   stopRequested = true;
   pendingAsk = null;
+  editor.setOverlay(null);
+  runAbort?.abort();
   view.showToast("stopping…");
   stopHook?.();
   void postStop(sid).catch(() => view.showToast("could not reach the server to stop"));
@@ -1658,7 +1820,7 @@ function runFullscreen(cmd: string): void {
 }
 
 function runLocalShell(cmd: string): void {
-  if (!cmd) return view.addSystem("usage: /cmd <command>");
+  if (!cmd) return view.addSystem("usage: /shell <command>");
   if (FULLSCREEN.test(cmd)) return runFullscreen(cmd);
   const r = spawnSync("bash", ["-lc", cmd], { cwd: process.cwd(), encoding: "utf8", timeout: 60000, maxBuffer: 4 * 1024 * 1024 });
   const out = r.error ? fail("couldn't run", r.error) : `${r.stdout ?? ""}${r.stderr ?? ""}`.replace(/\s+$/, "");
@@ -1680,7 +1842,8 @@ editor.onSubmit = async (text: string) => {
   // whatever was loaded from history has now been sent (or queued) as a new message
   editingPrompt = null;
   // only real prompts go into history; slash commands are commands, not prompts
-  if (!incognito && msg && !msg.startsWith("/")) pushPromptHistory(promptHistory, msg);
+  if (!incognito && msg && !msg.startsWith("/") && !retrying) pushPromptHistory(promptHistory, msg);
+  retrying = false;
   historyPos = -1;
   if (msg.startsWith("/")) { editor.setText(""); runCommand(msg); tui.requestRender(); return; }
   if (busy) {
@@ -1710,7 +1873,6 @@ editor.onSubmit = async (text: string) => {
   tui.requestRender();
 
   try {
-    stopRequested = false;
     liveLocal = true;   // the bus echoes our own run too: the POST stream is the copy in the view
     const sent = /(^|\s)@\S/.test(msg) ? `[working directory: ${process.cwd()}]\n\n${msg}` : msg;
     // pictures waiting to go: upload them first, so the server gets them with this message
@@ -1718,9 +1880,16 @@ editor.onSubmit = async (text: string) => {
     pendingImages = [];
     const atts = await Promise.all(runImages.map((p) => p.upload));
     const files = runImages.flatMap((p, i) => (atts[i] ? [{ name: p.ref.name, att: atts[i] }] : []));
-    shownImages = runImages.map((p) => p.ref);
+    // the request is aborted when the run is stopped: without it the response keeps
+    // streaming until the server closes it, and every stop leaks an open connection
+    runAbort = new AbortController();
+    const abort = runAbort;
+    if (stopRequested) abort.abort();  // esc landed while attachments uploaded
+    // only the pictures that actually made it to the server are drawn under the message
+    shownImages = runImages.filter((_, i) => atts[i]).map((p) => p.ref);
     let turns = 0;
-    for await (const ev of stoppable(streamChat({ sid, text: sent, settings: chatSettingsForSend(), temporary: incognito, files }))) {
+    let notifiedThisRun = false;
+    for await (const ev of stoppable(streamChat({ sid, text: sent, settings: chatSettingsForSend(), temporary: incognito, files }, abort.signal))) {
       if (ev.t === "echo") {
         // our own message — and a queued one the server picked up as the next turn in this stream
         const said = echoTextOf(ev);
@@ -1728,6 +1897,8 @@ editor.onSubmit = async (text: string) => {
         const imgs = turns === 0 ? shownImages : [];
         shownImages = [];
         if (said || imgs.length) view.addUser(said, imgs);
+        // the text of our own message, so the bus echo of it is recognised and ignored
+        if (said) lastOwnEcho = said;
         if (turns > 0) view.beginRun();
         turns++;
         tui.requestRender();
@@ -1763,7 +1934,9 @@ editor.onSubmit = async (text: string) => {
       tui.requestRender();
     }
     if (stopRequested) {
-      while (!(await waitForStop(sid, 5000))) view.showToast("still stopping on the server…");
+      // wait for the server to end the run, but never forever: an endless wait here
+      // would keep the finally block from running and leave the app stuck on "stopping…"
+      for (let i = 0; i < 6 && !(await waitForStop(sid, 1000)); i++) view.showToast("still stopping on the server…");
     }
     const fin = view.finish();
     if (stopRequested) {
@@ -1774,10 +1947,18 @@ editor.onSubmit = async (text: string) => {
     }
     usage.recordDuration(sid, fin.ms);
     if (CFG.bellAfterMs > 0 && fin.ms >= CFG.bellAfterMs) { try { if (process.stdout.isTTY) process.stdout.write("\x07"); } catch {} }
-    if (!notifiedFor.has(sid + ":" + fin.ms)) { notifiedFor.add(sid + ":" + fin.ms); notifyDone(fin.ms, view.run?.tools ?? 0); }
+    // one notification per run: the key was the duration, so a second run of the same
+    // length in the same chat never notified
+    if (!notifiedThisRun) { notifiedThisRun = true; notifyDone(fin.ms, view.run?.tools ?? 0); }
   } catch (e) {
-    lastDone = { ms: 0, bits: "error", isError: true };
-    view.apply({ t: "error", text: String(e) });
+    if (stopRequested) {
+      const fin = view.finish();
+      lastDone = { ...fin, bits: "stopped · " + fin.bits, isError: false };
+      view.showToast("run stopped");
+    } else {
+      lastDone = { ms: 0, bits: "error", isError: true };
+      view.apply({ t: "error", text: String(e) });
+    }
   } finally {
     liveLocal = false;
     busy = false;

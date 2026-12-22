@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { titleLine, hintLine, cyan, bold, dim } from "./style.ts";
 import { RAIL, railRow } from "./layout.ts";
+import { EFFORT_NAMES } from "./effort.ts";
 
 const sgr = (open: number, close: number) => (t: string) => `\x1b[${open}m${t}\x1b[${close}m`;
 const dimC = dim, boldC = bold, cyanC = cyan, yellowC = sgr(33, 39), redC = sgr(31, 39);
@@ -92,6 +93,7 @@ export function createUsageStore(filePath: string | null) {
   let data: StoreData = { version: 1, entries: [], sessions: {}, tier: DEFAULT_TIER };
   let dirty = false;
   let lastWrite = 0;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
   function load() {
     if (!filePath) return;
@@ -115,10 +117,22 @@ export function createUsageStore(filePath: string | null) {
   function persist(force = false) {
     if (!filePath || !dirty) return;
     const now = Date.now();
-    if (!force && now - lastWrite < 5000) return;
+    if (!force && now - lastWrite < 5000) {
+      // the write is throttled: keep the change and flush it when the window opens,
+      // so the last update of a session is never dropped on the floor
+      if (!flushTimer) {
+        flushTimer = setTimeout(() => { flushTimer = null; persist(true); }, 5000 - (now - lastWrite) + 50);
+        (flushTimer as any).unref?.();
+      }
+      return;
+    }
     try {
       prune(now);
-      fs.writeFileSync(filePath, JSON.stringify(data));
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      // write beside the file and rename it over: a crash mid-write cannot leave a half-written usage.json
+      const tmp = filePath + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(data));
+      fs.renameSync(tmp, filePath);
       dirty = false;
       lastWrite = now;
     } catch {}
@@ -182,10 +196,16 @@ export function createUsageStore(filePath: string | null) {
 
   // "5h" clears only the last five hours, "week" clears everything the week counts,
   // "session" clears the per-chat counters. "all" is week + session
-  function reset(scope: "5h" | "week" | "session" | "all" = "5h", now = Date.now()) {
+  function reset(scope: "5h" | "week" | "session" | "all" = "5h", sid?: string, now = Date.now()) {
+    // "5h" clears the last five hours: the entries inside the window go, the older ones stay
+    // (that is what resets the 5-hour meter, and leaves the week meter alone)
     if (scope === "5h") data.entries = data.entries.filter((e) => e.t < now - FIVE_HOURS_MS);
     if (scope === "week" || scope === "all") data.entries = [];
-    if (scope === "session" || scope === "all") data.sessions = {};
+    if (scope === "session" || scope === "all") {
+      data.sessions = {};
+      // the session meter counts this chat's entries, so those go too
+      if (sid) data.entries = data.entries.filter((e) => e.sid !== sid);
+    }
     dirty = true;
     persist(true);
   }
@@ -298,7 +318,8 @@ export function createUsageStore(filePath: string | null) {
         const otherTxt = sess.otherCount > 0
           ? `${sess.otherCount} other chat${sess.otherCount === 1 ? "" : "s"} in this window`
           : "no other chats in this window";
-        const names = ["off", "low", "medium", "high", "hypercode"];
+        // level 0 is off, 1..5 are the effort names — the same list the slider shows
+        const names = ["off", ...EFFORT_NAMES];
         const now = Date.now();
         const recent = data.entries.filter((e) => e.msg && e.t >= now - BURST_WINDOW_MS).length;
         const winTxt = live.window > 0 ? `${fmtTokens(live.window)} window ×${ctxWeight(live.window).toFixed(1)}` : "window ?";

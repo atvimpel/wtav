@@ -1,4 +1,4 @@
-import type { Component } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { CFG, darkPalette, terminalInk } from "./theme.ts";
 import { RAIL } from "./layout.ts";
 
@@ -16,7 +16,8 @@ const accentInk = () => ink(darkPalette().accent);
 const errorInk = () => ink(darkPalette().error);
 const textInk = () => ink(darkPalette().text);
 const stripAnsi = (s: string) => String(s ?? "").replace(/\x1b\[[0-9;]*m/g, "");
-const visLen = (s: string) => Array.from(stripAnsi(s)).length;
+// the width in terminal cells, not characters: a CJK character or an emoji takes two cells
+const visLen = (s: string) => visibleWidth(stripAnsi(s));
 
 function clipAnsi(s: string, w: number): string {
   s = String(s ?? "");
@@ -27,9 +28,11 @@ function clipAnsi(s: string, w: number): string {
       const m = /^(\x1b\[[0-9;]*m)/.exec(s.slice(i));
       if (m) { out += m[0]; i += m[0].length; esc = true; continue; }
     }
-    if (vis >= w) break;
     const ch = String.fromCodePoint(s.codePointAt(i) || 0);
-    out += ch; vis++; i += ch.length;
+    const cw = visibleWidth(ch);
+    // a character that would not fit is dropped whole, so a wide one never overflows the row
+    if (vis + cw > w) break;
+    out += ch; vis += cw; i += ch.length;
   }
   return esc ? out + "\x1b[0m" : out;
 }
@@ -130,7 +133,7 @@ export function attachmentChips(names: string[], width: number): string[] {
   if (!names.length) return [];
   const accent = accentInk();
   const dimFn = quoteInk();
-  const max = Math.max(12, Number(width) || 80);
+  const max = Math.max(1, Number(width) || 80);
   const clean = names.map((x) => String(x || "image").replace(/[\r\n]/g, ""));
   const chips = clean.map((n, k) => `[${k + 1} ▧ ${n}]`);
   // as many chips as fit, then "+N" for the rest
@@ -149,7 +152,7 @@ export function attachmentChips(names: string[], width: number): string[] {
   let line = "  " + shown.join(" ") + (left > 0 ? ` +${left}` : "");
   const hint = "  /image drop <n> · /image clear";
   const tail = visLen(line) + visLen(hint) <= max ? hint : "";
-  return [accent(line) + dimFn(tail)];
+  return [truncateToWidth(accent(line) + dimFn(tail), max)];
 }
 
 // ---- queued messages (shown above the composer while a reply is going) ----
@@ -169,7 +172,7 @@ export class QueueBar implements Component {
     if (!items.length) return [];
     const accent = accentInk(), dimm = dimInk();
     const out: string[] = [];
-    const max = Math.max(20, Number(width) || 80);
+    const max = Math.max(1, Number(width) || 80);
 
     for (let i = 0; i < Math.min(items.length, 3); i++) {
       const it = items[i];
@@ -180,7 +183,7 @@ export class QueueBar implements Component {
       const room = max - visLen(hint) - 2;
       out.push(joinLeftRight(clipAnsi(head + one, Math.max(12, room)), hint, max));
     }
-    if (items.length > 3) out.push(dimm(`    +${items.length - 3} more waiting, patience`));
+    if (items.length > 3) out.push(truncateToWidth(dimm(`    +${items.length - 3} more waiting, patience`), max));
     return out;
   }
 

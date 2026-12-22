@@ -17,8 +17,17 @@ export function ocDiffPick(a: any, names: string[]): string | null {
   return null;
 }
 
+// the lines of a text: CRLF is normalised and a final newline does not add an empty line,
+// so a file that only gained its trailing newline does not look like a deletion
+function linesOf(text: string): string[] {
+  const norm = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const out = norm.split("\n");
+  if (out.length > 1 && out[out.length - 1] === "") out.pop();
+  return out;
+}
+
 export function ocDiffOps(oldText: string, newText: string): DiffOp[] {
-  const A = oldText.split("\n"), B = newText.split("\n");
+  const A = linesOf(oldText), B = linesOf(newText);
   let p = 0;
   while (p < A.length && p < B.length && A[p] === B[p]) p++;
   let q = 0;

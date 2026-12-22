@@ -10,16 +10,19 @@ const HINT = "ctrl+t peek";
 function wrap(par: string, w: number): string[] {
   const words = par.split(/\s+/).filter(Boolean);
   const out: string[] = [];
+  const lim = Math.max(1, w);
   let line = "";
   for (const word of words) {
     let rest = word;
-    while (visibleWidth(rest) > w) {
+    while (visibleWidth(rest) > lim) {
       if (line) { out.push(line); line = ""; }
-      out.push(rest.slice(0, w));
-      rest = rest.slice(w);
+      const chunk = truncateToWidth(rest, lim, "");
+      if (!chunk) break;
+      out.push(chunk);
+      rest = rest.slice(chunk.length);
     }
     if (!line) line = rest;
-    else if (visibleWidth(line) + 1 + visibleWidth(rest) <= w) line += " " + rest;
+    else if (visibleWidth(line) + 1 + visibleWidth(rest) <= lim) line += " " + rest;
     else { out.push(line); line = rest; }
   }
   if (line) out.push(line);
@@ -71,7 +74,7 @@ export class ThinkingBlock implements Component {
       return [truncateToWidth(` ${RAIL.branch} ${dim(RAIL.nodeOpen)} ${dim(this.summary(paras.length))}   ${dim(HINT)}`, width)];
     }
 
-    if (width !== this.width) { this.width = width; this.prev = []; this.wrapped = []; }
+    if (width !== this.width) { this.width = width; this.prev = []; this.wrapped = []; this.lines = []; this.linesOf = ""; }
     if (this.linesOf === body && this.lines.length) return this.lines;
 
     const w = Math.max(8, width - visibleWidth(INDENT));
@@ -85,8 +88,8 @@ export class ThinkingBlock implements Component {
 
     const lines: string[] = [truncateToWidth(` ${RAIL.branch} ${RAIL.nodeNow} ${dim(this.summary(paras.length))}`, width)];
     paras.forEach((_, i) => {
-      if (i > 0) lines.push(dim(railGap()));
-      for (const l of this.wrapped[i]) lines.push(dim(INDENT + l));
+      if (i > 0) lines.push(truncateToWidth(dim(railGap()), width));
+      for (const l of this.wrapped[i]) lines.push(truncateToWidth(dim(INDENT + l), width));
     });
     this.lines = lines;
     this.linesOf = body;

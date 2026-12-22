@@ -69,12 +69,13 @@ export function parseEffort(input: string): EffortLevel | null {
   const q = String(input ?? "").trim().toLowerCase();
   if (!q) return null;
   // 5 (hypercode) is not typed; it is only reached by holding right on the slider
-  if (/^[1-4]$/.test(q)) return Number(q) as EffortLevel;
+  if (/^[0-4]$/.test(q)) return Number(q) as EffortLevel;
   const byName: Record<string, EffortLevel> = {
+    off: 0, none: 0,
     low: 1,
     medium: 2, med: 2, mid: 2, balanced: 2,
     high: 3, intense: 3,
-    extra: 4,
+    extra: 4, max: 4,
     // hypercode is not typed: it is only reached by holding right on the slider
   };
   return byName[q] ?? null;

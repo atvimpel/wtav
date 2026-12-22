@@ -60,6 +60,8 @@ export function ocGreeting(now?: Date): string {
   else greet = pick("night! one more thing?", "late one, huh");
 
   const d = now ?? new Date();
+  // the clock and the git state are read fresh: the greeting is cached for a couple of hours,
+  // the time of day is not
   const clock = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   const git = gitState();
 
@@ -69,7 +71,7 @@ export function ocGreeting(now?: Date): string {
   const line = [`${base}, ${user}${asks ? "?" : "."}`, dir, git, clock].filter(Boolean).join(" · ");
   cache.bucket = bucket;
   cache.text = line;
-  return cache.text;
+  return line;
 }
 
 // the vimpel's bulb, the top of the rail: lit in the scheme's hottest colour, the rail runs down from it

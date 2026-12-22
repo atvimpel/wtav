@@ -77,7 +77,7 @@ export interface Suggestion {
 }
 
 export interface Overlay {
-  render(width: number): string[];
+  render(width: number): readonly string[];
   handleInput(data: string): void;
 }
 
@@ -93,8 +93,12 @@ const COMMAND_ICON = "⌘";
 function withCursor(s: string, col: number): string {
   // the marker parks the terminal cursor here; the character under it is drawn in reverse video
   // so there is always a visible block even when the terminal hides its own cursor
-  const under = s.slice(col, col + 1) || " ";
-  return s.slice(0, col) + CURSOR_MARKER + "\x1b[7m" + under + "\x1b[27m" + s.slice(col + 1);
+  // the row is split by code points, never by code units: a surrogate pair cut in half
+  // would print as a replacement character and leave the cursor one column off
+  const cps = [...s];
+  const idx = Math.max(0, Math.min(cps.length, col));
+  const under = cps[idx] ?? " ";
+  return cps.slice(0, idx).join("") + CURSOR_MARKER + "\x1b[7m" + under + "\x1b[27m" + cps.slice(idx + 1).join("");
 }
 
 // menu colours by distance from the selected item, built from the theme's terminal slots:
@@ -146,7 +150,15 @@ export class Composer implements Component, Focusable {
   setAutocompleteMaxVisible(_n: number) {}
 
   // ---- overlay (pickers) ----
-  setOverlay(o: Overlay | null) { this.overlay = o; }
+  setOverlay(o: Overlay | null) {
+    this.overlay = o;
+    // a paste that arrived while a panel was open is applied once the panel closes
+    if (!o && this.pendingPaste) {
+      const p = this.pendingPaste;
+      this.pendingPaste = null;
+      this.insertPaste(p);
+    }
+  }
   // true while a menu or panel is open over the composer
   get overlayOpen(): boolean { return !!this.overlay; }
 
@@ -192,10 +204,22 @@ export class Composer implements Component, Focusable {
       if (logical.length === 0) rows.push({ start: offset, text: "" });
       let pos = 0;
       while (pos < logical.length) {
-        // a row ends after the last space that fits, so words stay whole;
-        // only a word longer than the whole row is broken mid-word
-        let end = Math.min(logical.length, pos + w);
+        // the row is measured in terminal cells, not code units: a CJK character or an emoji
+        // takes two cells, and a line measured in code units comes out wider than the screen
+        let end = pos;
+        let cells = 0;
+        while (end < logical.length) {
+          const ch = String.fromCodePoint(logical.codePointAt(end)!);
+          const cw = visibleWidth(ch);
+          if (cells + cw > w && end > pos) break;
+          cells += cw;
+          end += ch.length;
+        }
+        // a single character wider than the row still has to go somewhere
+        if (end === pos) end = pos + String.fromCodePoint(logical.codePointAt(pos)!).length;
         if (end < logical.length) {
+          // step back to the last space that fits, so words stay whole;
+          // only a word longer than the whole row is broken mid-word
           let k = end - 1;
           while (k > pos && logical[k] !== " ") k--;
           if (k > pos) end = k + 1;
@@ -205,15 +229,22 @@ export class Composer implements Component, Focusable {
       }
       offset += logical.length + 1;
     }
+    // the cursor sits on the row whose text it is inside; a cursor at the end of a line
+    // belongs to that line, not to the next one
     let row = 0;
     rows.forEach((r, i) => { if (r.start <= this.cursor) row = i; });
-    return { rows, row, col: this.cursor - rows[row].start };
+    const inRow = this.cursor - rows[row].start;
+    // the column is a code point index, so the cursor marker lands on a whole character
+    const col = [...rows[row].text.slice(0, Math.max(0, inRow))].length;
+    return { rows, row, col };
   }
 
   private moveLine(dir: -1 | 1, w: number) {
     const { rows, row, col } = this.layout(w);
     const target = Math.max(0, Math.min(rows.length - 1, row + dir));
-    this.cursor = rows[target].start + Math.min(col, rows[target].text.length);
+    // the column is a code point count, so it is clamped in characters and never splits a pair
+    const maxCol = [...rows[target].text].length;
+    this.cursor = rows[target].start + [...rows[target].text].slice(0, Math.min(col, maxCol)).join("").length;
   }
 
   private deleteWordBack() {
@@ -231,11 +262,17 @@ export class Composer implements Component, Focusable {
   }
 
   private pasteBuf: string | null = null;
+  private pasteTail = "";
+  private pendingPaste: string | null = null;
 
   handleInput(raw: string) {
     const before = this.text;
     this.feed(raw);
-    if (this.text !== before) this.menuIndex = 0;
+    if (this.text !== before) {
+      this.menuIndex = 0;
+      // the dismissal only covers the text it was made at
+      this.dismissedFor = null;
+    }
   }
 
   private feed(data: string) {
@@ -246,20 +283,35 @@ export class Composer implements Component, Focusable {
       if (at < 0) { this.route(rest); return; }
       if (at > 0) this.route(rest.slice(0, at));
       this.pasteBuf = "";
+      this.pasteTail = "";
       rest = rest.slice(at + START.length);
     }
-    const end = rest.indexOf(END);
-    if (end < 0) { this.pasteBuf += rest; return; }
-    this.pasteBuf += rest.slice(0, end);
+    // the terminator can arrive split across two reads, so the tail is kept and re-tested
+    const probe = this.pasteTail + rest;
+    const end = probe.indexOf(END);
+    if (end < 0) {
+      const keep = END.length - 1;
+      this.pasteTail = probe.slice(-keep);
+      this.pasteBuf += probe.slice(0, Math.max(0, probe.length - keep));
+      // a paste that never terminates must not grow without bound
+      if (this.pasteBuf.length > 1_000_000) {
+        this.insertPaste(this.pasteBuf);
+        this.pasteBuf = "";
+        this.pasteTail = "";
+      }
+      return;
+    }
+    this.pasteBuf += probe.slice(0, end);
     const pasted = this.pasteBuf;
     this.pasteBuf = null;
+    this.pasteTail = "";
     this.insertPaste(pasted);
-    const after = rest.slice(end + END.length);
+    const after = probe.slice(end + END.length);
     if (after) this.feed(after);
   }
 
   private insertPaste(t: string) {
-    if (this.overlay) return;
+    if (this.overlay) { this.pendingPaste = (this.pendingPaste ?? "") + t; return; }
     let clean = t.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
     if (this.onPaste && clean) clean = this.onPaste(clean);
     if (clean) this.insert(clean);
@@ -405,12 +457,13 @@ export class Composer implements Component, Focusable {
     if (!this.text) {
       const hint = "";
       const shown = this.focused ? withCursor(hint, 0) : hint;
-      input.push(bar + promptMark + shown);
+      input.push(truncateToWidth(bar + promptMark + shown, width));
     } else {
       visible.forEach((r, i) => {
         const body = plainInk(this.focused && winStart + i === row ? withCursor(r.text, col) : r.text);
         const mark = winStart + i === 0 ? promptMark : "  ";
-        input.push(bar + mark + body);
+        // clip to the terminal width: a row one cell too wide throws the renderer out
+        input.push(truncateToWidth(bar + mark + body, width));
       });
     }
 
@@ -426,6 +479,7 @@ export class Composer implements Component, Focusable {
 }
 
 
+// the width in terminal cells, not characters: CJK and emoji take two cells
 function visibleLen(s: string): number {
-  return s.replace(/\x1b\[[0-9;]*m/g, "").length;
+  return visibleWidth(s.replace(/\x1b\[[0-9;]*m/g, ""));
 }

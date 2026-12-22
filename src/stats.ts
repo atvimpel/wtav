@@ -28,7 +28,10 @@ function today(): Day {
 function save(): void {
   try {
     fs.mkdirSync(path.dirname(FILE), { recursive: true });
-    fs.writeFileSync(FILE, JSON.stringify(data, null, 2));
+    // write beside the file and rename it over, so a crash cannot leave a half-written usage.json
+    const tmp = FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.renameSync(tmp, FILE);
   } catch {}
 }
 
@@ -62,7 +65,8 @@ const fmt = (n: number) => (n >= 1e6 ? (n / 1e6).toFixed(1).replace(/\.0$/, "") 
 export function renderStats(weeks = 12, now = new Date()): string[] {
   const t = startOf(now);
   const dow = (t.getDay() + 6) % 7;
-  const thisMon = new Date(t.getTime() - dow * DAY_MS);
+  // calendar arithmetic, not 24h arithmetic: a DST change must not shift the grid a day
+  const thisMon = new Date(t.getFullYear(), t.getMonth(), t.getDate() - dow);
   // use calendar arithmetic so DST changes don't shift the grid
   const start = new Date(thisMon.getFullYear(), thisMon.getMonth(), thisMon.getDate() - (weeks - 1) * 7);
 
@@ -94,15 +98,16 @@ export function renderStats(weeks = 12, now = new Date()): string[] {
   // header with week numbers, aligned to 2-char columns
   const header = Array.from({ length: weeks }, (_, i) => {
     const w = String(i + 1);
-    // right-align in 2 chars so W1/W10 line up with glyphs
-    return w.padStart(2, " ");
-  }).join(" ");
+    // one cell per column, 3 chars wide, the same pitch as the glyph rows below, and the
+    // number starts exactly over the glyph of its own column
+    return w.padEnd(3, " ");
+  }).join("");
   lines.push(`      ${header}`);
   for (let r = 0; r < 7; r++) {
     let row = `  ${dayNames[r]} `;
     for (let w = 0; w < weeks; w++) {
       const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + w * 7 + r);
-      row += glyph(cellVal(d)) + " ";
+      row += glyph(cellVal(d)) + "  ";
     }
     lines.push(row.replace(/\s+$/, ""));
   }

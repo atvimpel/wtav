@@ -191,13 +191,18 @@ function lastCodeBlockIn(text: string): string | null {
 
 // ---- git branch (cached, patch: ocVimStatusBar git segment) ----
 let cachedGit: string | null | undefined = undefined;
+let cachedGitAt = 0;
+// the branch is cached, but only for a few seconds: a checkout in the same session
+// used to keep showing the old branch for the rest of the run
+const GIT_CACHE_MS = 5000;
 function getGitBranch(): string | null {
-  if (cachedGit !== undefined) return cachedGit;
+  if (cachedGit !== undefined && Date.now() - cachedGitAt < GIT_CACHE_MS) return cachedGit;
   cachedGit = null;
   try {
     const r = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8", timeout: 1500 });
     if (r.status === 0 && r.stdout.trim()) cachedGit = r.stdout.trim();
   } catch {}
+  cachedGitAt = Date.now();
   return cachedGit;
 }
 
@@ -361,7 +366,8 @@ export class StatusBar implements Component {
     }
     const joinLeft = () => left.join(" ");
     const joinRight = () => right.map((x) => x.text).join(sep);
-    const vis = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "").length;
+    // the width in terminal cells, not characters: CJK and emoji take two cells
+    const vis = (s: string) => visibleWidth(s.replace(/\x1b\[[0-9;]*m/g, ""));
     const maxWidth = Math.max(1, width - 2);
     const lineWidth = () => vis(joinLeft()) + (left.length && right.length ? vis(sep) : 0) + vis(joinRight());
     while (lineWidth() > maxWidth) {
@@ -503,7 +509,8 @@ export class ToolGroup implements Component {
   add(card: ToolCard) { this.cards.push(card); this.cacheKey = ""; }
   render(width: number): string[] {
     const cards = this.cards;
-    if (cards.length <= 1) return cards.flatMap((c) => c.render(width, false, BRANCH.mid.lead, BRANCH.mid.cont));
+    // the same shape as the multi-card case: a lone call is compact too, unless the tools are expanded
+    if (cards.length <= 1) return cards.flatMap((c) => c.render(width, !this.view.expandTools, BRANCH.mid.lead, BRANCH.mid.cont));
     const key = `${width}|${this.view.expandTools ? 1 : 0}|${cards.length}|` +
       cards.map((c) => c.state + ":" + c.secs + ":" + c.out.length).join(",");
     if (key === this.cacheKey) return this.cacheLines;
@@ -556,7 +563,7 @@ class StreamingReply implements Component {
   private md: Markdown | null = null;
   private mdText = "";
   private tailText = "";
-  private tailLines: { width: number; text: string; lines: string[] } | null = null;
+  private tailLines: { width: number; text: string; lines: readonly string[] } | null = null;
 
   setText(text: string, complete = false) {
     if (complete) {
@@ -594,7 +601,7 @@ class StreamingReply implements Component {
         this.tailLines = { width, text: tail, lines: new Text(tail, 0, 0).render(Math.max(1, width - visibleWidth(RAIL_LINE))) };
       }
       if (out.length) out.push(RAIL_LINE.trimEnd());
-      out.push(...this.tailLines.lines.map(rail));
+      out.push(...(this.tailLines?.lines ?? []).map(rail));
     }
     // the reply's first line is its node on the timeline, in the accent colour so it
     // reads as the agent's, while the prompt's node stays the user's
@@ -647,6 +654,9 @@ export class ChatView extends Container {
   private openGroup: ToolGroup | null = null;
   private lastRole: Role | "" = "";
   private transcript: { role: Role; text: string }[] = [];
+  // how many messages the transcript holds: the client compares it with the transcript
+  // the server sends, so an older snapshot cannot wipe what is already on screen
+  get messageCount(): number { return this.transcript.length; }
   private lastCodeBlock: string | null = null;
   private lastReply = "";
   private estChars = 0;
@@ -974,7 +984,13 @@ export class ChatView extends Container {
     // the last paragraph streams in as plain text; once the reply is over, render the whole
     // thing as markdown so *italics*, **bold** and the rest show up
     if (this.md && this.mdText.trim()) this.md.setText(replyText(this.mdText), true);
-    if (this.mdText.trim()) this.transcript.push({ role: "assistant", text: this.mdText });
+    if (this.mdText.trim()) {
+      // the final event already pushed this reply: pushing it again doubles every search hit
+      const last = this.transcript[this.transcript.length - 1];
+      if (!(last && last.role === "assistant" && last.text === this.mdText)) {
+        this.transcript.push({ role: "assistant", text: this.mdText });
+      }
+    }
     const run = this.run;
     let result = { ms: 0, bits: "", isError: false };
     if (run) {

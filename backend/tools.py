@@ -10,10 +10,11 @@ where ``d`` is the runtime context of the running chat:
     d["cfg"]      the resolved configuration
     d["timeout"]  shell timeout in seconds
 """
-import base64, datetime, json, os, queue, re, shlex, shutil, signal, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
+import copy, datetime, json, math, os, queue, re, shlex, shutil, signal, subprocess, sys, threading, time, urllib.request, urllib.error, uuid
 from urllib.parse import urlparse
 
 from backend import config as C
+from backend import desktop as DT
 from backend import providers as P
 from backend import pyexec
 from backend import render as RN
@@ -64,8 +65,8 @@ def tier_for_ctx(ctx, explicit=None):
         if e in ("medium", "mid", "m"):
             return "medium"
     try:
-        n = int(ctx or 0)
-    except (TypeError, ValueError):
+        n = int(float(ctx or 0))
+    except (TypeError, ValueError, OverflowError):
         n = 0
     if n <= 0:
         return "small"
@@ -122,29 +123,41 @@ def _coerce_scalar(value, want):
     """Turn '3' into 3 when the schema says integer, 'true' into True for boolean, etc.
     Returns (value, ok). Values that can't be converted are left alone so the
     validator can name the exact problem."""
-    if want == "integer" and isinstance(value, str):
-        try:
-            return int(value.strip()), True
-        except ValueError:
+    if want == "integer":
+        if isinstance(value, bool):
+            return value, False
+        if isinstance(value, float) and value.is_integer():
+            return int(value), True
+        if isinstance(value, str):
+            try:
+                return int(value.strip()), True
+            except ValueError:
+                try:
+                    f = float(value.strip())
+                    return (int(f), True) if f.is_integer() else (value, False)
+                except ValueError:
+                    return value, False
+    if want == "number":
+        if isinstance(value, bool):
+            return value, False
+        if isinstance(value, str):
             try:
                 f = float(value.strip())
-                return (int(f), True) if f.is_integer() else (value, False)
+                return (f, True) if math.isfinite(f) else (value, False)
             except ValueError:
                 return value, False
-    if want == "number" and isinstance(value, str):
-        try:
-            return float(value.strip()), True
-        except ValueError:
-            return value, False
     if want == "boolean" and isinstance(value, str):
         low = value.strip().lower()
-        if low in ("true", "1", "yes"): return True, True
-        if low in ("false", "0", "no"): return False, True
+        if low in ("true", "1", "yes", "on"):
+            return True, True
+        if low in ("false", "0", "no", "off"):
+            return False, True
         return value, False
-    if want == "array" and isinstance(value, str) and value.strip().startswith("["):
+    if want in ("array", "object") and isinstance(value, str) and value.strip()[:1] in "[{":
         try:
             parsed = json.loads(value)
-            if isinstance(parsed, list): return parsed, True
+            if isinstance(parsed, list if want == "array" else dict):
+                return parsed, True
         except ValueError:
             pass
     return value, True
@@ -159,10 +172,12 @@ def coerce_args(name, args, tool=None):
     if not isinstance(args, dict):
         return {}, "error: args must be a JSON object."
     out = dict(args)
-    props = ((tool or {}).get("parameters") or {}).get("properties") or {}
-    for key, spec in props.items():
-        if key in out and out[key] is not None:
-            out[key], _ = _coerce_scalar(out[key], (spec or {}).get("type"))
+    params = (tool or {}).get("parameters") if isinstance(tool, dict) else None
+    props = params.get("properties") if isinstance(params, dict) else None
+    if isinstance(props, dict):
+        for key, spec in props.items():
+            if key in out and out[key] is not None and isinstance(spec, dict):
+                out[key], _ = _coerce_scalar(out[key], spec.get("type"))
     for key in ("edits", "todos", "questions"):
         if key in out and isinstance(out[key], str) and out[key].strip():
             try:
@@ -173,24 +188,26 @@ def coerce_args(name, args, tool=None):
                     return out, "error: %s.%s must be a JSON array, got %s." % (name, key, type(parsed).__name__)
             except ValueError:
                 return out, "error: %s.%s must be a JSON array (as a string). Got text that is not valid JSON." % (name, key)
-    for key in ("replace_all", "run_in_background", "append"):
-        if key in out and isinstance(out[key], bool):
-            out[key] = "true" if out[key] else "false"
     return out, None
 
 
-
 def T(n, d, p, w=False, opt=()):
+    """String-typed tool. Optional args are declared too: a property the
+    schema never mentions is one strict providers reject the call for."""
+    props = {k: dict(v) if isinstance(v, dict) else {"type": "string"}
+             for k, v in (p or {}).items()}
+    for k in opt:
+        props.setdefault(k, {"type": "string"})
     return {"name": n, "description": d, "write": w,
-            "parameters": {"type": "object",
-                           "properties": {k: {"type": "string"} for k in p},
-                           "required": [k for k in p if k not in opt]}}
+            "parameters": {"type": "object", "properties": props,
+                           "required": [k for k in props if k not in opt]}}
 
 
 def TS(n, d, props, required=(), w=False):
     """Typed tool: props are full JSON schemas (type, enum, bounds, descriptions), not just strings."""
     return {"name": n, "description": d, "write": w,
-            "parameters": {"type": "object", "properties": props, "required": list(required)}}
+            "parameters": {"type": "object", "properties": copy.deepcopy(props),
+                           "required": list(required)}}
 
 
 _INT = lambda desc, lo=None, hi=None: {k: v for k, v in {"type": "integer", "description": desc,
@@ -203,19 +220,15 @@ TOOLS = [
     TS("read_file", "Read a file with line numbers. Use offset and limit to page through large files. Returns line-numbered content, so edits can match it exactly.", {"path": _STR("File path, absolute or relative to the workspace."), "offset": _INT("1-based line to start from.", 1), "limit": _INT("Maximum number of lines to return.", 1, 2000)}, ["path"]),
     TS("list_dir", "List the entries of one directory (names, marked as dir or file). Use it to see what is in a folder; use glob to find files by pattern.", {"path": _STR("Directory to list: an absolute path, or one starting with ~/ or relative to the workspace. Use the real path, never a placeholder.")}, ["path"]),
     TS("grep", "Search file CONTENTS for a regex. Returns file:line:content. Use it to find where a function, string or TODO appears.", {"pattern": _STR("Regular expression to search for."), "path": _STR("Directory or file to search in. Defaults to the workspace."), "include": _STR("Only search files matching this glob, for example *.py."), "context": _INT("Lines of context to show before and after each match.", 0, 10), "head_limit": _INT("Maximum number of matching lines to return.", 1, 500)}, ["pattern"]),
-    T("search_files", "Deprecated alias for grep. Use grep instead.", {"pattern": S_, "dir": S_}),
+    T("search_files", "Deprecated alias for grep. Use grep instead.", {"pattern": S_, "dir": S_}, opt=("dir",)),
     TS("glob", "Find FILES by glob pattern, for example **/*.py or src/**/*.ts. Returns matching paths, sorted. Use it to discover files instead of guessing paths.", {"pattern": _STR("Glob pattern to match file paths against."), "path": _STR("Directory to search in. Defaults to the workspace.")}, ["pattern"]),
-    T("remember", "Save one durable fact about the user to memory. Use for stable preferences, profile details, ongoing projects and corrections. Do not save passing details or secrets. Duplicates are ignored.", {"fact": S_, "category": S_}),
+    T("remember", "Save one durable fact about the user to memory. Use for stable preferences, profile details, ongoing projects and corrections. Do not save passing details or secrets. Duplicates are ignored.", {"fact": S_, "category": S_}, opt=("category",)),
     T("update_memory", "Correct or replace an existing memory by id when a fact has changed", {"id": S_, "fact": S_}),
     T("search_memory", "Search all saved memories by keyword. Use it when the memory you need is not in the list you were given.", {"query": S_}),
     T("forget", "Delete a memory by id", {"id": S_}),
     T("memory_list", "List the named markdown memory areas available to the assistant", {}),
     T("memory_read", "Read one markdown memory area", {"area": S_}),
     T("memory_write", "Replace or append to a markdown memory area. Use append=true to preserve existing notes.", {"area": S_, "content": S_}, True, opt=("append",)),
-    T("ui_get", "Read the current UI colour tokens (dark and light) and the custom CSS overrides", {}),
-    T("ui_set_color", "Change one UI colour token for the dark and/or light theme. Tokens: base, raised, overlay, subtle, elevated, text, text-muted, text-subtle, border, border-light, accent, accent-hover, accent-alt, error, warning, on-accent. Applies live.", {"token": S_, "dark": S_, "light": S_}),
-    T("ui_set_css", "Replace the custom CSS overrides that are layered on top of the page. Plain CSS only; no imports, remote URLs or markup. Applies live.", {"css": S_}),
-    T("ui_append_css", "Add CSS to the custom overrides without removing existing rules. Applies live.", {"css": S_}),
     T("web_search", "Search the web. Returns a numbered list of results (title, url, snippet). Cite useful results as [1], [2] and use fetch_page to read the pages you want to cite.", {"query": S_}, opt=("count",)),
     T("fetch_page", "Read a web page as text. Args: url. Use this for reading content. Only pass 'screenshot' if the user explicitly asks to see the page or a layout bug cannot be diagnosed from text. Screenshots are slow.",
       {"url": S_, "screenshot": S_}, opt=("screenshot",)),
@@ -235,11 +248,11 @@ TOOLS = [
        "Scripts that only touch paths inside the workspace run straight away, and in auto mode they run without asking at all.", {"code": S_, "filename": S_, "commands": S_}, True, opt=("code", "filename", "commands")),
     T("list_library", "List files in the user's Library (saved reference files)", {}),
     T("read_library", "Read a Library file by id", {"id": S_}),
-    T("save_to_library", "Save a text file into the user's Library. Use when the user asks you to save or keep something, or when you finish a document or file they will want to reuse. Returns the new library id.", {"name": S_, "content": S_}),
+    T("save_to_library", "Save a text file into the user's Library. Use when the user asks you to save or keep something, or when you finish a document or file they will want to reuse. Returns the new library id.", {"name": S_, "content": S_}, True),
     T("nb_list", "List the cells in this chat's notebook: id, type, language and a preview.", {}),
-    T("nb_write", "Create or update a notebook cell. Leave id empty to add a new cell. type is code or note; lang is python, node or bash for code. Put the full source in src. Use the notebook for code the user will run or iterate on, and for notes they should keep alongside it.", {"id": S_, "type": S_, "lang": S_, "src": S_, "name": S_}),
+    T("nb_write", "Create or update a notebook cell. Leave id empty to add a new cell. type is code or note; lang is python, node or bash for code. Put the full source in src. Use the notebook for code the user will run or iterate on, and for notes they should keep alongside it.", {"id": S_, "type": S_, "lang": S_, "src": S_, "name": S_}, True, opt=("id", "type", "lang", "src", "name")),
     T("nb_run", "Run a code cell in the notebook and return its output. Python cells run inside the chat's workspace, exactly like run_python. Only run code the user has asked to run or is clearly expecting to run.", {"id": S_}, True),
-    T("nb_delete", "Delete a notebook cell by id.", {"id": S_}),
+    T("nb_delete", "Delete a notebook cell by id.", {"id": S_}, True),
     T("update_plan", "Publish or update the plan for what you are about to do. The user sees this as a progress slider above the conversation, so keep it to 3-7 short steps in the order you will do them. "
        "'steps' is the list of steps, one per line (a JSON array works too). 'current' is the number of the step you are on now, counted from 1. "
        "Call it once before you start real work, then again after each step to move the slider along, and set status to 'done' when everything is finished. "
@@ -282,10 +295,24 @@ ASK_TOOL = {
         "required": ["questions"],
     },
 }
+# --- Desktop tools ---
+TOOLS.extend([
+    T("desktop_state", "Get current desktop state: monitors, workspaces, open windows (class, title, geometry, workspace), and active window. Call this before any desktop interaction to know what is where.", {}),
+    TS("desktop_focus", "Focus a window by class or address, or switch to a workspace. Use after desktop_state to target something specific.", {"target": _STR("Window class (e.g. 'helium'), 'address:0x…', or 'workspace:N'.")}, ["target"], w=True),
+    TS("desktop_open", "Open an application by name. If it is already running, focus the existing window instead of launching a second instance.", {"app": _STR("Application name or .desktop basename (e.g. 'helium', 'kitty').")}, ["app"], w=True),
+    TS("desktop_place_chat", "Float and pin the active terminal chat window in the top-right corner. Use only when the active window is the terminal running this chat.", {"width": _INT("Window width in pixels. Default 620.", 360, 3840), "height": _INT("Window height in pixels. Default 780.", 280, 2160), "margin": _INT("Screen-edge margin in pixels. Default 24.", 0, 300)}, [], w=True),
+    TS("desktop_screenshot", "Take a screenshot of the desktop. Returns a downscaled PNG the model can see. Use after focusing the target window.", {"monitor": _STR("Monitor name like 'eDP-1', or empty for all."), "max_width": _INT("Max width in pixels to downscale to. Default 800.", 256, 3840)}, []),
+    TS("desktop_click", "Click at screen coordinates. Requires prior desktop_screenshot to know where to click.", {"x": _INT("X coordinate in pixels."), "y": _INT("Y coordinate in pixels."), "button": _STR("'left', 'right', or 'middle'. Default 'left'.")}, ["x", "y"], w=True),
+    TS("desktop_type", "Type text into the focused window using synthetic keyboard input. The target window must already be focused.", {"text": _STR("Text to type.")}, ["text"], w=True),
+    TS("desktop_key", "Press a key or key combination (e.g. 'Return', 'ctrl+c', 'super+v').", {"keys": _STR("Key name or combo, evdev-style.")}, ["keys"], w=True),
+    TS("desktop_move_cursor", "Move the mouse cursor to screen coordinates without clicking.", {"x": _INT("X coordinate."), "y": _INT("Y coordinate.")}, ["x", "y"], w=True),
+    TS("desktop_scroll", "Scroll at the current cursor position.", {"direction": _STR("'up' or 'down'."), "amount": _INT("Number of scroll clicks. Default 3.", 1, 50)}, ["direction"], w=True),
+])
+
 TOOLS.append(ASK_TOOL)
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
-GUARDED_TOOLS = {"run_python"}
+GUARDED_TOOLS = {"run_python", "desktop_click", "desktop_type", "desktop_key", "desktop_scroll", "desktop_move_cursor"}
 
 PLUGIN_GROUPS = {
     "web": {"label": "Web tools", "tools": {"web_search", "fetch_page", "render_page"}},
@@ -294,6 +321,7 @@ PLUGIN_GROUPS = {
     "library": {"label": "Library", "tools": {"list_library", "read_library", "save_to_library"}},
     "knowledge": {"label": "Knowledge bases", "tools": {"knowledge_search"}},
     "notebook": {"label": "Notebook", "tools": {"nb_list", "nb_write", "nb_run", "nb_delete"}},
+    "desktop": {"label": "Desktop control", "tools": {"desktop_state", "desktop_focus", "desktop_open", "desktop_place_chat", "desktop_screenshot", "desktop_click", "desktop_type", "desktop_key", "desktop_move_cursor", "desktop_scroll"}},
 }
 
 
@@ -310,23 +338,39 @@ def register_handler(name):
 
 
 FILE_ARG_KEYS = ("path", "file_path", "dir")
-FILE_TOOLS = {"read_file", "list_dir", "grep", "glob", "search_files", "edit", "multi_edit", "write_file", "apply_patch"}
+FILE_TOOLS = {"read_file", "list_dir", "grep", "glob", "search_files", "edit",
+              "multi_edit", "write_file", "apply_patch", "fetch_page", "render_page"}
 _PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", re.M)
+_PATCH_MOVE_RE = re.compile(r"^\*\*\* Move to: (.+)$", re.M)
 
 
 def _outside_workspace(name, args, d):
     """The first path a file tool would reach outside this chat's workspace, or None.
     Only applies while Non-workspace access is off (Permissions & safety in /settings)."""
+    args = args if isinstance(args, dict) else {}
     try:
-        cfg = P.cfg()
+        cfg = _ctx(d).get("cfg") or P.cfg()
     except Exception:
         return None
-    if cfg.get("non_workspace_access", True) is not False:
+    if not isinstance(cfg, dict) or cfg.get("non_workspace_access", True) is not False:
         return None
     ws = os.path.realpath(_workspace(d))
-    raws = [str(args.get(k) or "") for k in FILE_ARG_KEYS]
+    raws = []
+    if name in ("fetch_page", "render_page"):
+        url = str(args.get("url") or "").strip()
+        if url and "://" not in url:
+            raws.append(url)
+        elif url.lower().startswith("file://"):
+            raws.append(url[7:])
+    else:
+        raws = [str(args.get(k) or "") for k in FILE_ARG_KEYS]
     if name == "apply_patch":
-        raws += _PATCH_FILE_RE.findall(str(args.get("patch") or ""))
+        patch = str(args.get("patch") or "")
+        raws += _PATCH_FILE_RE.findall(patch) + _PATCH_MOVE_RE.findall(patch)
+    if name == "glob":
+        pattern = str(args.get("pattern") or "")
+        if os.path.isabs(_expand(pattern)) or ".." in pattern.replace("\\", "/").split("/"):
+            raws.append(pattern.split("*")[0] or pattern)
     for raw in raws:
         raw = raw.strip()
         if not raw:
@@ -338,6 +382,19 @@ def _outside_workspace(name, args, d):
         if real != ws and not real.startswith(ws + os.sep):
             return raw
     return None
+
+
+_SECRET_ENV = re.compile(r"(?i)(api[_-]?key|access[_-]?token|secret|password|passwd|"
+                         r"private[_-]?key|auth[_-]?token|bearer)")
+
+
+def _child_env():
+    """Environment for model-run commands: the user's, minus credentials.
+    A shell command has no business inheriting the backend's provider keys."""
+    return {k: v for k, v in os.environ.items()
+            if not _SECRET_ENV.search(k)
+            and k not in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
+                          "LOCAL_API_KEY")}
 
 
 def _sandbox_cmd(cmd, shell, cwd, sid):
@@ -355,49 +412,62 @@ def _sandbox_cmd(cmd, shell, cwd, sid):
     if not bwrap:
         raise RuntimeError("sandbox mode is on but bubblewrap (bwrap) is not installed")
     ws = os.path.realpath(C.workspace_dir(sid))
-    inner = cmd if isinstance(cmd, str) else " ".join(shlex.quote(x) for x in cmd)
+    os.makedirs(ws, exist_ok=True)
+    inner = cmd if isinstance(cmd, str) else " ".join(shlex.quote(str(x)) for x in cmd)
     argv = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--bind", ws, ws, "--chdir", cwd or ws, "--die-with-parent", "--", "/bin/sh", "-c", inner]
+            "--bind", ws, ws, "--chdir", cwd or ws, "--die-with-parent",
+            "--unshare-pid", "--", "/bin/sh", "-c", inner]
     return argv, False
 
 
 def execute_tool(name, args, d):
+    if not isinstance(args, dict):
+        args = {}
     handler = TOOL_HANDLERS.get(name)
     if not handler:
         return f"unknown tool: {name}"
     if name in FILE_TOOLS:
-        outside = _outside_workspace(name, args or {}, d)
+        outside = _outside_workspace(name, args, d)
         if outside:
             return (f"error: {outside} is outside this chat's workspace folder, and non-workspace access is off. "
                     "Ask the user to turn it on under Permissions & safety in /settings, or work inside the workspace.")
     try:
-        return handler(args or {}, d)
+        out = handler(args, d)
     except ToolStopped:
         raise
     except Exception as e:
-        return f"error executing {name}: {e}"
+        return f"error executing {name}: {str(e)[:500]}"
+    return out if isinstance(out, str) else str(out)
 
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
 _FEATURE_CACHE = {"ts": 0, "val": None}
 _FEATURE_TTL = 5.0
+_FEATURE_LOCK = threading.Lock()
 
 def feature_data():
-    import time as _time
-    if _FEATURE_CACHE["val"] is not None and _time.monotonic() - _FEATURE_CACHE["ts"] < _FEATURE_TTL:
-        return _FEATURE_CACHE["val"]
+    now = time.monotonic()
+    with _FEATURE_LOCK:
+        if _FEATURE_CACHE["val"] is not None and now - _FEATURE_CACHE["ts"] < _FEATURE_TTL:
+            return copy.deepcopy(_FEATURE_CACHE["val"])
     d = C.load(C.FEATURE_P, {})
+    if not isinstance(d, dict):
+        d = {}
     plugins = d.get("plugins") if isinstance(d.get("plugins"), dict) else {}
     out = {
-        "skills": [x for x in d.get("skills", []) if isinstance(x, dict)][:100],
-        "connectors": [x for x in d.get("connectors", []) if isinstance(x, dict)][:30],
+        "skills": [x for x in d.get("skills", []) if isinstance(x, dict)][:100]
+                  if isinstance(d.get("skills"), list) else [],
+        "connectors": [x for x in d.get("connectors", []) if isinstance(x, dict)][:30]
+                      if isinstance(d.get("connectors"), list) else [],
         "plugins": {k: bool(plugins.get(k, True)) for k in PLUGIN_GROUPS},
-        "mcp_servers": [x for x in d.get("mcp_servers", []) if isinstance(x, dict)][:20],
+        "mcp_servers": [x for x in d.get("mcp_servers", []) if isinstance(x, dict)][:20]
+                       if isinstance(d.get("mcp_servers"), list) else [],
     }
-    _FEATURE_CACHE["val"] = out
-    _FEATURE_CACHE["ts"] = _time.monotonic()
-    return out
+    with _FEATURE_LOCK:
+        _FEATURE_CACHE["val"] = out
+        _FEATURE_CACHE["ts"] = time.monotonic()
+    return copy.deepcopy(out)
 
 
 def connector_slug(name):
@@ -425,128 +495,200 @@ def valid_connector_url(url):
         return False
 
 
-_LIVE_TOOLS_CACHE = {"ts": 0, "val": None}
+_LIVE_TOOLS_CACHE = {"by_key": {}}
 _LIVE_TOOLS_TTL = 5.0
+_LIVE_TOOLS_LOCK = threading.Lock()
 
 def live_tools(tier=None):
     """Base tools filtered by plugins, plus connectors and MCP tools.
 
     Tier-aware: tier small -> only CORE_SET, with SHORT_DESCS (same tools,
     ~60% fewer tokens). Tier large/medium -> full list, full descriptions.
-    Cache is keyed by tier. When tier is None, read thread-local model_tier
-    set by the agent loop from the model's ctx; default small.
-    """
-    import time as _time
+    Cache is keyed by tier AND the mode/flags that change the list, so a
+    research turn never inherits a normal turn's tools (or the reverse)."""
     if tier is None:
         tier = getattr(P._TL, "model_tier", None) or "small"
     tier = str(tier).lower() if str(tier).lower() in ("small", "medium", "large") else "small"
-    cache = _LIVE_TOOLS_CACHE.setdefault("by_tier", {})
-    ent = cache.get(tier)
-    if ent is not None and _time.monotonic() - ent[0] < _LIVE_TOOLS_TTL:
-        return [dict(t) for t in ent[1]]
     c = P.cfg()
     research = getattr(P._TL, "mode", None) == "research"
     fd = feature_data()
     enabled = fd["plugins"]
+    key = (tier, research, bool(c.get("web_search", True)), bool(c.get("use_memory", True)),
+           bool(c.get("use_notebook", True)),
+           tuple(sorted(k for k, v in enabled.items() if not v)),
+           len(fd["connectors"]), len(fd["mcp_servers"]))
+    now = time.monotonic()
+    with _LIVE_TOOLS_LOCK:
+        ent = _LIVE_TOOLS_CACHE["by_key"].get(key)
+        if ent is not None and now - ent[0] < _LIVE_TOOLS_TTL:
+            return copy.deepcopy(ent[1])
     off = set()
     if research:
         off |= {"ask_user"}
     if not c.get("web_search", True) and not research:
         off |= {"web_search", "fetch_page"}
     if not c.get("use_memory", True):
-        off |= {"remember", "update_memory", "search_memory", "forget"}
+        off |= {"remember", "update_memory", "search_memory", "forget",
+                "memory_list", "memory_read", "memory_write"}
     if not c.get("use_notebook", True):
         off |= {"nb_list", "nb_write", "nb_run", "nb_delete"}
     for pid, group in PLUGIN_GROUPS.items():
         if not enabled.get(pid, True):
             off |= group["tools"]
-    out = [t for t in TOOLS if t["name"] not in off]
-    used = set()
+    out = [copy.deepcopy(t) for t in TOOLS if t["name"] not in off]
+    used = {t["name"] for t in out}
     for x in fd["connectors"]:
         name = str(x.get("name", "")).strip()
         slug = connector_slug(name)
-        if not x.get("enabled") or not name or slug in used or not valid_connector_url(x.get("url", "")):
+        tool_name = "connector_" + slug
+        if not x.get("enabled") or not name or tool_name in used \
+                or not valid_connector_url(x.get("url", "")):
             continue
-        used.add(slug)
+        used.add(tool_name)
         desc = (str(x.get("description") or ("Call the " + name + " connector"))[:500] +
                 ". Send a JSON string in payload; the connector receives it as the request body.")
-        out.append(T("connector_" + slug, desc, {"payload": S_}, True))
+        out.append(T(tool_name, desc, {"payload": S_}, True))
     for server in fd.get("mcp_servers", []):
         if not server.get("enabled"):
             continue
-        for tool in server.get("tools", []):
-            if tool.get("enabled", True) is False:
+        tools = server.get("tools") if isinstance(server.get("tools"), list) else []
+        for tool in tools:
+            if not isinstance(tool, dict) or tool.get("enabled", True) is False:
                 continue
             nm = str(tool.get("name", ""))
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", nm):
                 continue
-            key = "mcp_" + str(server.get("id", ""))[:8] + "__" + nm[:48]
-            out.append({"name": key,
+            key_name = "mcp_" + str(server.get("id", ""))[:8] + "__" + nm[:48]
+            if key_name in used:
+                continue
+            used.add(key_name)
+            out.append({"name": key_name,
                         "description": ("MCP server " + str(server.get("name", "")) + ": " +
                                         str(tool.get("description", "")))[:1000],
                         "write": True,
-                        "parameters": tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict)
+                        "parameters": copy.deepcopy(tool["inputSchema"])
+                        if isinstance(tool.get("inputSchema"), dict)
                         else {"type": "object", "properties": {}}})
     if tier == "small":
         out = [t for t in out if t["name"] in CORE_SET]
-        shorted = []
         for t in out:
-            nt = dict(t)
             if t["name"] in SHORT_DESCS:
-                nt["description"] = SHORT_DESCS[t["name"]]
-            shorted.append(nt)
-        out = shorted
-    _LIVE_TOOLS_CACHE["val"] = out
-    _LIVE_TOOLS_CACHE["ts"] = _time.monotonic()
-    cache[tier] = (_time.monotonic(), out)
-    return [dict(t) for t in out]
+                t["description"] = SHORT_DESCS[t["name"]]
+    with _LIVE_TOOLS_LOCK:
+        _LIVE_TOOLS_CACHE["by_key"][key] = (time.monotonic(), out)
+    return copy.deepcopy(out)
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to URLs that pass the same public-HTTPS check,
+    so a connector cannot bounce the request onto the local network."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not valid_connector_url(newurl):
+            raise urllib.error.HTTPError(newurl, code, "redirect to a non-public URL refused",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _checked_opener():
+    return urllib.request.build_opener(_CheckedRedirect())
+
+
 def mcp_rpc(server, method, params=None, timeout=25):
     """Call an MCP server and return the JSON-RPC *result* (raises RuntimeError on a protocol error).
     stdio servers get the initialize handshake first; the whole exchange is bounded by timeout."""
-    params = params or {}
+    if not isinstance(server, dict):
+        raise ValueError("MCP server is not configured")
+    params = params if isinstance(params, dict) else {}
+    try:
+        timeout = max(1, min(float(timeout or 25), 300))
+    except (TypeError, ValueError):
+        timeout = 25
     if server.get("transport") == "http":
         url = str(server.get("url") or "")
         if not valid_connector_url(url):
             raise ValueError("MCP HTTP endpoint must be a public HTTPS URL")
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
         req = urllib.request.Request(url, body, {"Content-Type": "application/json",
-                                                 "Accept": "application/json"})
+                                                 "Accept": "application/json, text/event-stream"})
         if server.get("token"):
-            req.add_header("Authorization", "Bearer " + str(server["token"]))
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            resp = json.loads(r.read().decode())
+            req.add_header("Authorization", "Bearer " + str(server["token"])[:500])
+        with _checked_opener().open(req, timeout=timeout) as r:
+            raw = r.read(2 * 1024 * 1024 + 1)
+        if len(raw) > 2 * 1024 * 1024:
+            raise RuntimeError("MCP response too large")
+        resp = _parse_mcp_http(raw.decode("utf-8", "replace"))
     else:
         resp = _mcp_stdio(server, method, params, timeout)
-    if isinstance(resp, dict) and resp.get("error"):
+    if not isinstance(resp, dict):
+        raise RuntimeError("MCP server returned no JSON-RPC response")
+    if resp.get("error"):
         err = resp["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
         raise RuntimeError(str(msg or "MCP server returned an error")[:500])
-    return (resp or {}).get("result") or {}
+    result = resp.get("result")
+    return result if isinstance(result, dict) else {}
+
+
+def _parse_mcp_http(text):
+    """A streamable-HTTP MCP reply is either plain JSON or SSE data lines."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    found = None
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            try:
+                msg = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and "id" in msg:
+                found = msg
+    return found
 
 
 MCP_PROTOCOL = "2024-11-05"
 
 
 def _mcp_stdio(server, method, params, timeout):
-    cmd = [str(server.get("command") or "")] + [str(a) for a in (server.get("args") or [])]
+    raw_args = server.get("args") if isinstance(server.get("args"), list) else []
+    cmd = [str(server.get("command") or "")] + [str(a)[:1000] for a in raw_args[:32]]
     if not cmd[0]:
         raise ValueError("MCP server has no command")
-    env = dict(os.environ)
-    env.update({str(k): str(v) for k, v in (server.get("env") or {}).items()})
+    env = _child_env()
+    extra = server.get("env") if isinstance(server.get("env"), dict) else {}
+    env.update({str(k)[:100]: str(v)[:2000] for k, v in list(extra.items())[:32]})
     kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, text=True, env=env, **kw)
-    lines = queue.Queue()
+    lines = queue.Queue(maxsize=200)
 
     def reader():
         try:
-            for line in proc.stdout:
+            while True:
+                line = proc.stdout.readline(1024 * 1024)
+                if not line:
+                    break
+                if len(line) >= 1024 * 1024 and not line.endswith("\n"):
+                    continue  # over-long line: drop it rather than grow memory
                 try:
-                    lines.put(json.loads(line))
+                    msg = json.loads(line)
                 except ValueError:
+                    continue
+                try:
+                    lines.put_nowait(msg)
+                except queue.Full:
                     pass
+        except Exception:
+            pass
         finally:
-            lines.put(None)
+            try:
+                lines.put_nowait(None)
+            except queue.Full:
+                pass
     threading.Thread(target=reader, daemon=True).start()
     deadline = time.monotonic() + timeout
 
@@ -558,11 +700,11 @@ def _mcp_stdio(server, method, params, timeout):
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise RuntimeError(f"the MCP server did not answer within {timeout}s")
+                raise RuntimeError(f"the MCP server did not answer within {timeout:g}s")
             try:
                 msg = lines.get(timeout=left)
             except queue.Empty:
-                raise RuntimeError(f"the MCP server did not answer within {timeout}s")
+                raise RuntimeError(f"the MCP server did not answer within {timeout:g}s")
             if msg is None:
                 raise RuntimeError("the MCP server closed its output")
             if isinstance(msg, dict) and msg.get("id") == rid:
@@ -581,23 +723,33 @@ def _mcp_stdio(server, method, params, timeout):
     except (BrokenPipeError, OSError) as e:
         raise RuntimeError(f"could not talk to the MCP server: {e}")
     finally:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
         if proc.poll() is None:
             _kill_tree(proc)
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
 def _ctx(d):
     """Runtime context of the current tool call."""
-    return d or {}
+    return d if isinstance(d, dict) else {}
 
 
 def _sid(d):
-    return _ctx(d).get("sid") or ""
+    return str(_ctx(d).get("sid") or "")
 
 
 def _sess(d):
-    return _ctx(d).get("sess")
+    sess = _ctx(d).get("sess")
+    return sess if isinstance(sess, dict) else None
 
 
 def _workspace(d):
@@ -617,72 +769,150 @@ def _expand(p):
     return os.path.expanduser(str(p or ""))
 
 
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
+def _resolve_in_ws(raw, d):
+    """A tool path: absolute as given, relative inside the chat workspace."""
+    p = _expand(raw)
+    if p and not os.path.isabs(p):
+        p = os.path.join(C.ensure_workspace(_sid(d)), p)
+    return os.path.normpath(p) if p else p
+
+
+def _atomic_write_text(path, text):
+    """Write via a temp file in the same folder, then rename over the target,
+    keeping the old file's permissions. A crash mid-write never truncates."""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = _mkstemp_in(folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            mode = os.stat(path).st_mode
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _mkstemp_in(folder):
+    import tempfile
+    return tempfile.mkstemp(dir=folder, prefix=".vimpel-", suffix=".tmp")
+
+
+def _int_arg(args, key, default, lo, hi):
+    try:
+        v = int(float(args.get(key)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(v, hi))
+
+
+def _bool_arg(v):
+    if isinstance(v, bool):
+        return v
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 _READ_CACHE = {}
 _READ_CACHE_TTL = 2.0
+_READ_CACHE_LOCK = threading.Lock()
+_READ_MAX_BYTES = 8 * 1024 * 1024
+
+
 def _read_cached(path):
     try:
         st = os.stat(path)
-        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if st.st_size > _READ_MAX_BYTES:
+        return "too-big"
+    key = (os.path.realpath(path), st.st_mtime_ns, st.st_size)
+    now = time.time()
+    with _READ_CACHE_LOCK:
         ent = _READ_CACHE.get(key)
-        now = time.time()
         if ent and now - ent[0] < _READ_CACHE_TTL:
             return ent[1]
-        with open(path, "r", errors="replace") as f:
-            lines = f.read().splitlines()
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(_READ_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if b"\0" in raw[:8192]:
+        return "binary"
+    lines = raw.decode("utf-8", "replace").splitlines()
+    with _READ_CACHE_LOCK:
         if len(_READ_CACHE) > 200:
             _READ_CACHE.clear()
         _READ_CACHE[key] = (now, lines)
-        return lines
-    except OSError:
-        return None
+    return lines
+
 
 @register_handler("read_file")
 def handle_read_file(args, d):
-    try:
-        path = _expand(args.get("path") or "")
-        if path and not os.path.isabs(path):
-            ws = C.ensure_workspace(_sid(d))
-            cand = os.path.join(ws, path)
-            if os.path.exists(cand) or not os.path.exists(path):
-                path = cand
-        try:
-            offset = int(args.get("offset") or 1)
-        except (TypeError, ValueError):
-            offset = 1
-        try:
-            limit = int(args.get("limit") or 2000)
-        except (TypeError, ValueError):
-            limit = 2000
-        offset = max(1, offset)
-        limit = max(1, min(limit, 2000))
-        lines = _read_cached(path)
-        if lines is None:
-            return "error reading file: %s" % ("no such file: " + path)
-        total = len(lines)
-        if offset > total and total:
-            return "error: %s has %d lines, offset %d is past the end." % (path, total, offset)
-        sel = lines[offset - 1: offset - 1 + limit]
-        width = len(str(min(total, offset - 1 + len(sel))))
-        out = ["File: %s (%d lines, showing %d-%d)" % (path, total, offset, offset - 1 + len(sel))]
-        for i, line in enumerate(sel, start=offset):
-            out.append("%s-> %s" % (str(i).rjust(width), line))
-        if offset - 1 + len(sel) < total:
-            out.append("... (%d more lines - call read_file with offset=%d)" % (total - (offset - 1 + len(sel)), offset + len(sel)))
-        return "\n".join(out)
-    except Exception as e:
-        return "error reading file: %s" % e
+    raw = str(args.get("path") or "").strip()
+    if not raw:
+        return "error: read_file needs path."
+    path = _expand(raw)
+    if not os.path.isabs(path):
+        cand = os.path.join(C.ensure_workspace(_sid(d)), path)
+        if os.path.exists(cand) or not os.path.exists(path):
+            path = cand
+    if os.path.isdir(path):
+        return "error: %s is a directory. Use list_dir." % path
+    offset = _int_arg(args, "offset", 1, 1, 10 ** 9)
+    limit = _int_arg(args, "limit", 2000, 1, 2000)
+    lines = _read_cached(path)
+    if lines is None:
+        return "error reading file: no such file: %s" % path
+    if lines == "binary":
+        return "error: %s looks like a binary file." % path
+    if lines == "too-big":
+        return "error: %s is larger than %d MB; use grep or bash to inspect part of it." % (
+            path, _READ_MAX_BYTES // (1024 * 1024))
+    total = len(lines)
+    if offset > total and total:
+        return "error: %s has %d lines, offset %d is past the end." % (path, total, offset)
+    sel = lines[offset - 1: offset - 1 + limit]
+    width = len(str(min(total, offset - 1 + len(sel)) or 1))
+    out = ["File: %s (%d lines, showing %d-%d)" % (path, total, offset, offset - 1 + len(sel))]
+    for i, line in enumerate(sel, start=offset):
+        if len(line) > 2000:
+            line = line[:2000] + " ... [line truncated]"
+        out.append("%s-> %s" % (str(i).rjust(width), line))
+    if offset - 1 + len(sel) < total:
+        out.append("... (%d more lines - call read_file with offset=%d)"
+                   % (total - (offset - 1 + len(sel)), offset + len(sel)))
+    return "\n".join(out)[:60000]
 
 
 @register_handler("list_dir")
 def handle_list_dir(args, d):
+    raw = str(args.get("path") or "").strip()
+    if not raw:
+        return "error: list_dir needs path."
+    p = _resolve_in_ws(raw, d)
     try:
-        p = _expand(args["path"])
-        return "\n".join(e + ("/" if os.path.isdir(os.path.join(p, e)) else "")
-                         for e in sorted(os.listdir(p)))
-    except Exception as e:
+        names = sorted(os.listdir(p))
+    except OSError as e:
         return f"error listing dir: {e}"
+    out = []
+    for e in names[:500]:
+        full = os.path.join(p, e)
+        mark = "/" if os.path.isdir(full) else ""
+        if os.path.islink(full):
+            mark += " (symlink)"
+        out.append(e + mark)
+    if len(names) > 500:
+        out.append("... (%d more entries)" % (len(names) - 500))
+    return "\n".join(out) or "(empty directory)"
 
 
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".pcchat", "dist", "build", ".next", "target", ".idea", ".vscode"}
@@ -690,77 +920,91 @@ _SKIP_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".exe", ".dll", "
 
 def _grep_search(pattern, root, include=None, context=0, head_limit=30):
     import fnmatch
+    pattern = str(pattern or "")
+    if not pattern:
+        return "error: grep needs pattern."
+    if len(pattern) > 500:
+        return "error: grep pattern is too long (500 chars max)."
     try:
-        rx = re.compile(str(pattern or ""), re.MULTILINE)
+        rx = re.compile(pattern, re.MULTILINE)
     except re.error as e:
         return "error: invalid regex %r: %s" % (pattern, e)
-    if not root:
-        root = "."
-    root = _expand(root)
-    matches = []
+    root = _expand(root or ".")
     if os.path.isfile(root):
         files = [root]
     elif os.path.isdir(root):
         files = []
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [x for x in dirnames if x not in _SKIP_DIRS and not x.startswith(".")]
+            dirnames[:] = [x for x in dirnames
+                           if x not in _SKIP_DIRS and not x.startswith(".")
+                           and not os.path.islink(os.path.join(dirpath, x))]
             for fn in sorted(filenames):
-                if include and not fnmatch.fnmatch(fn, include):
+                if include and not fnmatch.fnmatch(fn, str(include)):
                     continue
                 if os.path.splitext(fn)[1].lower() in _SKIP_EXTS:
                     continue
-                files.append(os.path.join(dirpath, fn))
+                full = os.path.join(dirpath, fn)
+                if os.path.islink(full):
+                    continue
+                files.append(full)
+                if len(files) >= 5000:
+                    break
+            if len(files) >= 5000:
+                break
     else:
         return "error: no such file or directory: %s" % root
-    lim = max(1, min(head_limit or 30, 100))
+    lim = max(1, min(int(head_limit or 30), 500))
+    context = max(0, min(int(context or 0), 10))
+    matches = []
     for fp in files:
         try:
-            with open(fp, "r", errors="ignore") as f:
-                lines = f.read().splitlines()
+            if os.path.getsize(fp) > 2 * 1024 * 1024:
+                continue
+            with open(fp, "rb") as f:
+                raw = f.read(2 * 1024 * 1024)
         except OSError:
             continue
+        if b"\0" in raw[:8192]:
+            continue
+        lines = raw.decode("utf-8", "replace").splitlines()
         for i, line in enumerate(lines, 1):
-            if rx.search(line):
+            if rx.search(line[:4000]):
+                shown = line[:300]
                 if context:
                     lo = max(1, i - context)
                     hi = min(len(lines), i + context)
-                    ctx = "\n".join("  %d: %s" % (n, lines[n-1]) for n in range(lo, hi + 1) if n != i)
-                    matches.append("%s:%d: %s\n%s" % (fp, i, line, ctx) if ctx else "%s:%d: %s" % (fp, i, line))
+                    ctx = "\n".join("  %d: %s" % (n, lines[n - 1][:300])
+                                     for n in range(lo, hi + 1) if n != i)
+                    matches.append("%s:%d: %s\n%s" % (fp, i, shown, ctx) if ctx
+                                   else "%s:%d: %s" % (fp, i, shown))
                 else:
-                    matches.append("%s:%d: %s" % (fp, i, line))
+                    matches.append("%s:%d: %s" % (fp, i, shown))
                 if len(matches) >= lim:
                     break
         if len(matches) >= lim:
             break
     if not matches:
         return "no matches"
-    return "Grep: %d match(es) for %r in %s\n%s" % (len(matches), pattern, root, "\n".join(matches)[:8000])
+    return "Grep: %d match(es) for %r in %s\n%s" % (len(matches), pattern, root,
+                                                    "\n".join(matches)[:16000])
+
 
 @register_handler("grep")
 def handle_grep(args, d):
     root = str(args.get("path") or args.get("dir") or "")
-    if root and not os.path.isabs(_expand(root)):
-        root = os.path.join(C.ensure_workspace(_sid(d)), root)
-    if not root:
-        root = C.ensure_workspace(_sid(d))
-    try:
-        context = int(args.get("context") or 0)
-    except (TypeError, ValueError):
-        context = 0
-    try:
-        head_limit = int(args.get("head_limit") or 30)
-    except (TypeError, ValueError):
-        head_limit = 30
-    return _grep_search(args.get("pattern"), root, include=args.get("include") or None, context=context, head_limit=head_limit)
+    root = _resolve_in_ws(root, d) if root else C.ensure_workspace(_sid(d))
+    return _grep_search(args.get("pattern"), root,
+                        include=args.get("include") or None,
+                        context=_int_arg(args, "context", 0, 0, 10),
+                        head_limit=_int_arg(args, "head_limit", 30, 1, 500))
+
 
 @register_handler("search_files")
 def handle_search_files(args, d):
     root = str(args.get("dir") or args.get("path") or "")
-    if root and not os.path.isabs(_expand(root)):
-        root = os.path.join(C.ensure_workspace(_sid(d)), root)
-    if not root:
-        root = C.ensure_workspace(_sid(d))
+    root = _resolve_in_ws(root, d) if root else C.ensure_workspace(_sid(d))
     return _grep_search(args.get("pattern"), root, head_limit=25)
+
 
 @register_handler("glob")
 def handle_glob(args, d):
@@ -768,54 +1012,55 @@ def handle_glob(args, d):
     pattern = str(args.get("pattern") or "").strip()
     if not pattern:
         return "error: glob needs pattern, e.g. **/*.py"
+    if len(pattern) > 500:
+        return "error: glob pattern is too long (500 chars max)."
     base = str(args.get("path") or "")
-    if base and not os.path.isabs(_expand(base)):
-        base = os.path.join(C.ensure_workspace(_sid(d)), base)
-    if not base:
-        base = C.ensure_workspace(_sid(d))
-    base = _expand(base)
+    base = _resolve_in_ws(base, d) if base else C.ensure_workspace(_sid(d))
     if not os.path.isdir(base):
         return "error: no such directory: %s" % base
     pats = [pattern]
     if pattern.startswith("**/"):
         pats.append(pattern[3:])
     found = []
+    seen_entries = 0
     for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [x for x in dirnames if x not in _SKIP_DIRS and not x.startswith(".")]
-        for fn in filenames:
-            rel = os.path.relpath(os.path.join(dirpath, fn), base)
-            if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(fn, pat) for pat in pats):
-                found.append(rel)
-        if len(found) >= 200:
+        dirnames[:] = [x for x in dirnames
+                       if x not in _SKIP_DIRS and not x.startswith(".")
+                       and not os.path.islink(os.path.join(dirpath, x))]
+        for name in list(dirnames) + list(filenames):
+            seen_entries += 1
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, base)
+            if any(fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(name, pat) for pat in pats):
+                found.append(rel + ("/" if os.path.isdir(full) else ""))
+        if len(found) >= 400 or seen_entries >= 50000:
             break
-    found = sorted(set(found))[:100]
+    found = sorted(set(found))[:200]
     if not found:
         return "no files matching %r in %s" % (pattern, base)
-    return "Glob: %d file(s) matching %r\n%s" % (len(found), pattern, "\n".join(found))
+    return "Glob: %d match(es) for %r\n%s" % (len(found), pattern, "\n".join(found))
 
 
 @register_handler("write_file")
 def handle_write_file(args, d):
-    """Write the content as plain text — it is never JSON-encoded.
-
-    A relative path is resolved inside the chat's workspace, so the file
-    lands with the rest of the chat's files.  The file opens in the side
-    panel right away, so the user sees what you made.
-    """
+    """Create a NEW file. A relative path lands in the chat's workspace."""
+    raw = str(args.get("path") or "").strip()
+    if not raw:
+        return "error: write_file needs path."
+    p = _resolve_in_ws(raw, d)
+    if os.path.lexists(p):
+        return (f"error: {p} already exists. write_file only creates new files. Change it with apply_patch "
+                "('*** Update File: <path>' with context lines), or Delete File and Add File the same path in one patch.")
+    content = args.get("content", "")
+    if not isinstance(content, str):
+        return "error: write_file content must be text."
+    if len(content) > 5 * 1024 * 1024:
+        return "error: content is larger than 5 MB."
     try:
-        p = _expand(args["path"])
-        if not os.path.isabs(p):
-            p = os.path.join(C.ensure_workspace(_sid(d)), p)
-        if os.path.exists(p):
-            return (f"error: {p} already exists. write_file only creates new files. Change it with apply_patch "
-                    "('*** Update File: <path>' with context lines), or Delete File and Add File the same path in one patch.")
-        content = args.get("content", "")
-        C.write_text(p, content)
-        sid = _sid(d)
-        out = {"ok": True, "path": p}
-        return json.dumps(out, ensure_ascii=False)
-    except Exception as e:
+        _atomic_write_text(p, content)
+    except OSError as e:
         return f"error writing file: {e}"
+    return json.dumps({"ok": True, "path": p}, ensure_ascii=False)
 
 
 def _patch_read(p):
@@ -824,6 +1069,8 @@ def _patch_read(p):
         raise PA.PatchError(f"{p} is a folder, not a file")
     if not os.path.isfile(p):
         return None
+    if os.path.getsize(p) > 8 * 1024 * 1024:
+        raise PA.PatchError(f"{p} is larger than 8 MB, so it cannot be patched")
     with open(p, "rb") as f:
         raw = f.read()
     if b"\0" in raw[:8192]:
@@ -833,7 +1080,8 @@ def _patch_read(p):
 
 @register_handler("apply_patch")
 def handle_apply_patch(args, d):
-    """Apply a patch atomically: every file is checked before the first write."""
+    """Apply a patch atomically: every file is checked before the first write,
+    and a write failure rolls the earlier files back."""
     ws = C.ensure_workspace(_sid(d))
 
     def resolve(rel):
@@ -842,40 +1090,57 @@ def handle_apply_patch(args, d):
             p = os.path.join(ws, p)
         return os.path.normpath(p)
 
+    patch = args.get("patch", "")
+    if not isinstance(patch, str) or not patch.strip():
+        return "error applying patch: patch is empty"
+    if len(patch) > 2 * 1024 * 1024:
+        return "error applying patch: patch is larger than 2 MB"
     try:
-        ops = PA.parse(args.get("patch", ""))
+        ops = PA.parse(patch)
         changes, summary = PA.plan(ops, resolve, _patch_read)
     except PA.PatchError as e:
         return f"error applying patch: {e}"
     except UnicodeDecodeError as e:
         return f"error applying patch: a file is not valid UTF-8 ({e})"
+    originals = {}
+    for p, _text in changes:
+        if p not in originals:
+            try:
+                originals[p] = _patch_read(p)
+            except Exception:
+                originals[p] = None
     try:
         for p, text in changes:
             if text is None:
-                if os.path.exists(p):
+                if os.path.isfile(p) or os.path.islink(p):
                     os.remove(p)
                 continue
-            os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-            with open(p, "w", encoding="utf-8", newline="") as f:
-                f.write(text)
+            _atomic_write_text(p, text)
     except OSError as e:
-        return f"error writing patched files: {e}. Some files may already be written; check them before retrying."
+        for p, orig in originals.items():
+            try:
+                if orig is None:
+                    if os.path.isfile(p):
+                        os.remove(p)
+                else:
+                    _atomic_write_text(p, orig)
+            except OSError:
+                pass
+        return f"error writing patched files: {e}. The patch was rolled back."
     lines = []
-    for s in summary:
-        if s["kind"] == "deleted":
-            lines.append(f"- deleted {s['path']}")
+    for entry in summary:
+        if entry["kind"] == "deleted":
+            lines.append(f"- deleted {entry['path']}")
         else:
-            verb = "added" if s["kind"] == "added" else "updated"
-            lines.append(f"- {verb} {s['path']} (+{s['plus']} -{s['minus']})")
+            verb = "added" if entry["kind"] == "added" else "updated"
+            lines.append(f"- {verb} {entry['path']} (+{entry['plus']} -{entry['minus']})")
     n = len(summary)
     return f"patched {n} file{'s' if n != 1 else ''}:\n" + "\n".join(lines)
 
 
 def _edit_resolve(path, d):
-    pth = _expand(str(path or ""))
-    if not os.path.isabs(pth):
-        pth = os.path.join(C.ensure_workspace(_sid(d)), pth)
-    return os.path.normpath(pth)
+    return _resolve_in_ws(str(path or ""), d)
+
 
 def _apply_one_edit(text, old, new, replace_all, path_for_err):
     if old == "":
@@ -888,7 +1153,7 @@ def _apply_one_edit(text, old, new, replace_all, path_for_err):
         hint = ""
         if first:
             for i, line in enumerate(text.splitlines(), 1):
-                if first and first[:20] in line:
+                if first[:20] in line:
                     hint = " Line %d looks close: %s" % (i, line.strip()[:120])
                     break
         raise ValueError("old_string not found in %s (0 matches).%s Re-read the file with read_file and copy old_string exactly, including whitespace." % (path_for_err, hint))
@@ -896,41 +1161,66 @@ def _apply_one_edit(text, old, new, replace_all, path_for_err):
         raise ValueError("old_string matches %d times in %s. Add more surrounding context so it matches once, or set replace_all=true." % (count, path_for_err))
     return text.replace(old, new), count
 
+
 def _diff_text(old, new, path):
     import difflib
     short = path.lstrip("/")
-    diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), fromfile="a/" + short, tofile="b/" + short, lineterm=""))
+    diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(),
+                                           fromfile="a/" + short, tofile="b/" + short, lineterm=""))
     return diff[:8000] + ("\n... (diff truncated)" if len(diff) > 8000 else "")
+
+
+def _read_for_edit(path):
+    if os.path.isdir(path):
+        return None, "error: %s is a directory." % path
+    try:
+        if os.path.getsize(path) > 8 * 1024 * 1024:
+            return None, "error: %s is larger than 8 MB." % path
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        return None, "error: cannot read %s: %s. Use read_file first, or write_file to create it." % (path, e)
+    if b"\0" in raw[:8192]:
+        return None, "error: %s looks like a binary file." % path
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "error: %s is not valid UTF-8." % path
+
 
 @register_handler("edit")
 def handle_edit(args, d):
     path = _edit_resolve(args.get("file_path") or args.get("path"), d)
-    old = str(args.get("old_string") if args.get("old_string") is not None else "")
-    new = str(args.get("new_string") if args.get("new_string") is not None else "")
-    ra = args.get("replace_all")
-    replace_all = bool(ra) if isinstance(ra, bool) else str(ra or "").lower() in ("1", "true", "yes", "on")
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except OSError as e:
-        return "error: cannot read %s: %s. Use read_file first, or write_file to create it." % (path, e)
+    if not path:
+        return "error: edit needs file_path."
+    old = args.get("old_string")
+    new = args.get("new_string")
+    if not isinstance(old, str) or not isinstance(new, str):
+        return "error: edit needs old_string and new_string as text."
+    replace_all = _bool_arg(args.get("replace_all"))
+    text, err = _read_for_edit(path)
+    if err:
+        return err
     try:
         new_text, count = _apply_one_edit(text, old, new, replace_all, path)
     except ValueError as e:
         return "error: %s" % e
     try:
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(new_text)
+        _atomic_write_text(path, new_text)
     except OSError as e:
         return "error writing %s: %s" % (path, e)
-    at = text.find(old) if old else -1
+    at = text.find(old)
     line_no = text[:at].count("\n") + 1 if at >= 0 else 0
     where = " at line %d" % line_no if line_no else ""
-    return "Edited %s%s (%d replacement%s):\n```diff\n%s\n```" % (path, where, count, "s" if count != 1 else "", _diff_text(text, new_text, path))
+    return "Edited %s%s (%d replacement%s):\n```diff\n%s\n```" % (
+        path, where, count, "s" if count != 1 else "", _diff_text(text, new_text, path))
+
 
 @register_handler("multi_edit")
 def handle_multi_edit(args, d):
     path = _edit_resolve(args.get("file_path") or args.get("path"), d)
+    if not path:
+        return "error: multi_edit needs file_path."
     edits = args.get("edits")
     if isinstance(edits, str):
         try:
@@ -939,42 +1229,52 @@ def handle_multi_edit(args, d):
             return "error: edits must be a JSON array of {old_string, new_string} objects."
     if not isinstance(edits, list) or not edits:
         return "error: multi_edit needs a non-empty edits list of {old_string, new_string}."
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except OSError as e:
-        return "error: cannot read %s: %s. Use read_file first." % (path, e)
+    if len(edits) > 100:
+        return "error: multi_edit takes at most 100 edits at once."
+    text, err = _read_for_edit(path)
+    if err:
+        return err
     cur = text
     total = 0
     try:
         for i, e in enumerate(edits, 1):
             if not isinstance(e, dict):
                 raise ValueError("edit %d is not an object with old_string/new_string." % i)
-            ra = e.get("replace_all")
-            ra = bool(ra) if isinstance(ra, bool) else str(ra or "").lower() in ("1", "true", "yes", "on")
-            cur, n = _apply_one_edit(cur, str(e.get("old_string") or ""), str(e.get("new_string") or ""), ra, path)
+            old, new = e.get("old_string"), e.get("new_string")
+            if not isinstance(old, str) or not isinstance(new, str):
+                raise ValueError("edit %d needs old_string and new_string as text." % i)
+            cur, n = _apply_one_edit(cur, old, new, _bool_arg(e.get("replace_all")), path)
             total += n
     except ValueError as e:
         return "error in edit: %s Nothing was written." % e
     try:
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(cur)
+        _atomic_write_text(path, cur)
     except OSError as e:
         return "error writing %s: %s" % (path, e)
-    return "Multi-edited %s (%d edits, %d replacements):\n```diff\n%s\n```" % (path, len(edits), total, _diff_text(text, cur, path))
+    return "Multi-edited %s (%d edits, %d replacements):\n```diff\n%s\n```" % (
+        path, len(edits), total, _diff_text(text, cur, path))
+
 
 _BASH_JOBS = {}
+_BASH_JOBS_LOCK = threading.Lock()
+
 
 def _bash_run_sync(command, timeout, cwd, stop_event=None, sid=None):
     started = time.time()
     try:
-        code, out, err, timed_out = _run_group(command, timeout, cwd=cwd, shell=True, stop_event=stop_event, sid=sid)
+        code, out, err, timed_out = _run_group(command, timeout, cwd=cwd, shell=True,
+                                               stop_event=stop_event, sid=sid)
+    except ToolStopped:
+        raise
     except Exception as e:
         return "error: could not start the command: %s" % e, None
     dur = round(time.time() - started, 2)
     if timed_out:
-        return "Exit code: (timed out after %ss)\nDuration: %ss\nStdout:\n%s\nStderr:\n%s" % (timeout, dur, (out or "")[-4000:], (err or "")[-4000:]), None
-    return "Exit code: %s\nDuration: %ss\nStdout:\n%s\nStderr:\n%s" % (code, dur, (out or "")[-4000:] or "(empty)", (err or "")[-4000:] or "(empty)"), code
+        return "Exit code: (timed out after %ss)\nDuration: %ss\nStdout:\n%s\nStderr:\n%s" % (
+            timeout, dur, (out or "")[-4000:], (err or "")[-4000:]), None
+    return "Exit code: %s\nDuration: %ss\nStdout:\n%s\nStderr:\n%s" % (
+        code, dur, (out or "")[-4000:] or "(empty)", (err or "")[-4000:] or "(empty)"), code
+
 
 @register_handler("bash")
 def handle_bash(args, d):
@@ -982,53 +1282,79 @@ def handle_bash(args, d):
     desc = str(args.get("description") or "").strip()
     if not command:
         return "error: bash needs command."
+    if len(command) > 20000:
+        return "error: bash command is too long (20000 chars max); write a script file instead."
     if not desc:
         return "error: bash needs description (3-10 words saying what the command does) - it is shown in the UI."
-    try:
-        timeout = int(args.get("timeout") or 120)
-    except (TypeError, ValueError):
-        timeout = 120
-    timeout = max(1, min(timeout, 600))
-    bg = args.get("run_in_background")
-    bg = bool(bg) if isinstance(bg, bool) else str(bg or "").lower() in ("1", "true", "yes", "on")
+    timeout = _int_arg(args, "timeout", 120, 1, 600)
+    bg = _bool_arg(args.get("run_in_background"))
     cwd = C.ensure_workspace(_sid(d)) if _sid(d) else os.path.expanduser("~")
     if not bg:
-        body, _ = _bash_run_sync(command, timeout, cwd, stop_event=d.get("stop_event"), sid=_sid(d))
+        body, _ = _bash_run_sync(command, timeout, cwd, stop_event=_ctx(d).get("stop_event"),
+                                 sid=_sid(d))
         return body
+    with _BASH_JOBS_LOCK:
+        done = [k for k, v in _BASH_JOBS.items() if v.get("done")]
+        for k in done[:-20]:
+            _BASH_JOBS.pop(k, None)
+        if sum(1 for v in _BASH_JOBS.values() if not v.get("done")) >= 8:
+            return "error: 8 background bash jobs are already running; poll or wait for one."
     job_id = uuid.uuid4().hex[:8]
-    rec = {"command": command, "description": desc, "out": "", "err": "", "code": None, "done": False, "started": time.time(), "timeout": timeout}
+    rec = {"command": command, "description": desc, "out": "", "err": "", "code": None,
+           "done": False, "started": time.time(), "timeout": timeout, "sid": _sid(d)}
+
     def _bg():
         try:
-            code, out, err, timed_out = _run_group(command, timeout, cwd=cwd, shell=True, stop_event=d.get("stop_event"), sid=_sid(d))
-            rec.update(out=out or "", err=err or "", code=None if timed_out else code, done=True)
+            code, out, err, timed_out = _run_group(
+                command, timeout, cwd=cwd, shell=True,
+                stop_event=_ctx(d).get("stop_event"), sid=_sid(d),
+                on_output=lambda stream, text: rec.__setitem__(
+                    stream, (rec[stream] + text)[-20000:]))
+            rec.update(out=(out or "")[-20000:], err=(err or "")[-20000:],
+                       code=None if timed_out else code, done=True)
         except ToolStopped:
             rec.update(err="stopped by user", done=True)
         except Exception as e:
-            rec.update(err=str(e), done=True)
+            rec.update(err=str(e)[:500], done=True)
+
     t = threading.Thread(target=_bg, daemon=True)
     rec["thread"] = t
-    _BASH_JOBS[job_id] = rec
+    with _BASH_JOBS_LOCK:
+        _BASH_JOBS[job_id] = rec
     t.start()
-    return "Started background bash job %s (%s): %s\nPoll with bash_output job_id=%s." % (job_id, desc, command, job_id)
+    return "Started background bash job %s (%s): %s\nPoll with bash_output job_id=%s." % (
+        job_id, desc, command, job_id)
+
 
 @register_handler("bash_output")
 def handle_bash_output(args, d):
     job_id = str(args.get("job_id") or "").strip()
-    rec = _BASH_JOBS.get(job_id)
-    if not rec:
+    with _BASH_JOBS_LOCK:
+        rec = _BASH_JOBS.get(job_id)
+    if not rec or (rec.get("sid") and _sid(d) and rec["sid"] != _sid(d)):
         return "error: no background bash job %r. Start one with bash run_in_background=true." % job_id
     if not rec["done"]:
         elapsed = round(time.time() - rec["started"], 1)
-        return "Job %s still running (%ss so far): %s\nOutput so far:\n%s\nCall bash_output again." % (job_id, elapsed, rec["command"], (rec.get("out") or "")[-2000:] or "(no output yet)")
-    return "Job %s finished: %s\nExit code: %s\nStdout:\n%s\nStderr:\n%s" % (job_id, rec["command"], rec["code"], (rec.get("out") or "")[-4000:] or "(empty)", (rec.get("err") or "")[-4000:] or "(empty)")
+        return "Job %s still running (%ss so far): %s\nOutput so far:\n%s\nCall bash_output again." % (
+            job_id, elapsed, rec["command"], (rec.get("out") or "")[-2000:] or "(no output yet)")
+    return "Job %s finished: %s\nExit code: %s\nStdout:\n%s\nStderr:\n%s" % (
+        job_id, rec["command"], rec["code"], (rec.get("out") or "")[-4000:] or "(empty)",
+        (rec.get("err") or "")[-4000:] or "(empty)")
+
 
 @register_handler("run_shell")
 def handle_run_shell(args, d):
-    limit = int(_ctx(d).get("timeout") or 600)
+    command = str(args.get("command") or "").strip()
+    if not command:
+        return "error: run_shell needs command."
+    limit = _int_arg(_ctx(d), "timeout", 600, 1, 3600)
+    cwd = C.ensure_workspace(_sid(d)) if _sid(d) else os.path.expanduser("~")
     try:
-        code, out, err, timed_out = _run_group(str(args.get("command") or ""), limit,
-                                               cwd=os.path.expanduser("~"), shell=True,
-                                               stop_event=d.get("stop_event"), sid=_sid(d))
+        code, out, err, timed_out = _run_group(command, limit, cwd=cwd, shell=True,
+                                               stop_event=_ctx(d).get("stop_event"),
+                                               sid=_sid(d))
+    except ToolStopped:
+        raise
     except Exception as e:
         return f"error: could not start the command: {e}"
     text = (out + err)[-20000:]
@@ -1042,22 +1368,29 @@ def handle_run_shell(args, d):
 class ToolStopped(Exception):
     """A tool was stopped by the user pressing stop. Not an error: the turn ends as Stopped."""
 
+
 _RUNNING_PROCS = {}
 _PROCS_LOCK = threading.Lock()
+
+
 def register_proc(sid, proc):
     if not sid or proc is None:
         return
     with _PROCS_LOCK:
         _RUNNING_PROCS.setdefault(str(sid), set()).add(proc)
+
+
 def unregister_proc(sid, proc):
     if not sid or proc is None:
         return
     with _PROCS_LOCK:
-        s = _RUNNING_PROCS.get(str(sid))
-        if s is not None:
-            s.discard(proc)
-            if not s:
+        procs = _RUNNING_PROCS.get(str(sid))
+        if procs is not None:
+            procs.discard(proc)
+            if not procs:
                 _RUNNING_PROCS.pop(str(sid), None)
+
+
 def kill_procs_for_sid(sid):
     """Kill every child process still running for this chat (stop button)."""
     if not sid:
@@ -1070,13 +1403,34 @@ def kill_procs_for_sid(sid):
         except Exception:
             pass
 
+
 def _kill_tree(proc):
     """Stop a process and everything it started (POSIX: its process group; Windows: its tree)."""
+    if proc is None or proc.poll() is not None:
+        return
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=10)
         else:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = None
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+                deadline = time.monotonic() + 0.5
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            else:
+                proc.kill()
     except (OSError, subprocess.SubprocessError):
         try:
             proc.kill()
@@ -1084,47 +1438,79 @@ def _kill_tree(proc):
             pass
 
 
-def _run_group(cmd, timeout, cwd=None, shell=False, stop_event=None, sid=None):
+_OUTPUT_CAP = 512 * 1024
+
+
+def _run_group(cmd, timeout, cwd=None, shell=False, stop_event=None, sid=None, on_output=None):
     """Run a command with no stdin (so prompts fail instead of hanging) in its own process group.
     Returns (exit_code or None, stdout, stderr, timed_out).
-    Raises ToolStopped when the user pressed stop: the child process (and
-    its tree) is killed first, so stop does not wait for the command to
-    finish on its own. Was: proc.communicate(timeout) blocked up to 600s
-    with no stop check, so stop during bash/run_shell did nothing until
-    the command finished or timed out.
-    """
+
+    Output is drained incrementally with a cap, so a timeout or a stop still
+    returns what the command printed, and a chatty command cannot grow
+    memory without bound. Raises ToolStopped when the user pressed stop."""
     cmd, shell = _sandbox_cmd(cmd, shell, cwd, sid)
+    try:
+        timeout = float(timeout or 60)
+    except (TypeError, ValueError, OverflowError):
+        timeout = 60.0
+    if timeout != timeout or timeout in (float("inf"), float("-inf")):
+        timeout = 60.0
+    timeout = max(1.0, min(timeout, 3600.0))
     kw = {"start_new_session": True} if os.name != "nt" else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     proc = subprocess.Popen(cmd, shell=shell, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, cwd=cwd, **kw)
+                            stderr=subprocess.PIPE, text=True, errors="replace",
+                            cwd=cwd, env=_child_env(), **kw)
     register_proc(sid, proc)
-    try:
-        box = {}
-        def _comm():
-            try:
-                box["out"], box["err"] = proc.communicate()
-            except Exception as e:
-                box["exc"] = e
-        t = threading.Thread(target=_comm, daemon=True)
+    sinks = {"out": [], "err": []}
+    sizes = {"out": 0, "err": 0}
+
+    def drain(stream, key):
+        try:
+            while True:
+                chunk = stream.read(8192)
+                if not chunk:
+                    break
+                sinks[key].append(chunk)
+                sizes[key] += len(chunk)
+                while sizes[key] > _OUTPUT_CAP and len(sinks[key]) > 1:
+                    sizes[key] -= len(sinks[key].pop(0))
+                if sizes[key] > _OUTPUT_CAP:
+                    sinks[key][0] = sinks[key][0][-_OUTPUT_CAP:]
+                    sizes[key] = len(sinks[key][0])
+                if on_output is not None:
+                    try:
+                        on_output(key, chunk)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    readers = [threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True),
+               threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True)]
+    for t in readers:
         t.start()
-        deadline = time.monotonic() + max(1, timeout)
-        while t.is_alive():
-            # 50ms poll: a stop is noticed within a tick, not a quarter second later
-            t.join(timeout=0.05)
-            if not t.is_alive():
-                break
+    try:
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
             if stop_event is not None and stop_event.is_set():
                 _kill_tree(proc)
-                # the tree is dead within a moment; don't sit on the pipe reader for 5s
-                t.join(timeout=1)
+                proc.wait(timeout=2)
+                for t in readers:
+                    t.join(timeout=0.5)
                 raise ToolStopped("stopped by user")
             if time.monotonic() >= deadline:
                 _kill_tree(proc)
-                t.join(timeout=1)
-                return None, (box.get("out") or "") if isinstance(box.get("out"), str) else "", (box.get("err") or "") if isinstance(box.get("err"), str) else "", True
-        if "exc" in box:
-            raise box["exc"]
-        return proc.returncode, box.get("out") or "", box.get("err") or "", False
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                for t in readers:
+                    t.join(timeout=0.5)
+                return None, "".join(sinks["out"]), "".join(sinks["err"]), True
+            time.sleep(0.02)
+        for t in readers:
+            t.join(timeout=2)
+        return proc.returncode, "".join(sinks["out"]), "".join(sinks["err"]), False
     finally:
         unregister_proc(sid, proc)
         if proc.poll() is None:
@@ -1138,6 +1524,10 @@ def scan_script(code, commands, d):
     return pyexec.scan_batch(code or "", commands or "", _workspace(d))
 
 
+_DESKTOP_INPUT = {"desktop_click", "desktop_type", "desktop_key",
+                  "desktop_scroll", "desktop_move_cursor"}
+
+
 def guard_check(name, args, d):
     """Decide whether a tool call needs the user's approval.
 
@@ -1146,12 +1536,18 @@ def guard_check(name, args, d):
     the default treatment: write tools ask, unless the user turned on
     auto mode.
     """
+    args = args if isinstance(args, dict) else {}
     out = {"verdict": "auto", "reason": "", "code": "", "scan": None, "guarded": False}
     if name in ("edit", "multi_edit"):
         if name == "edit":
-            out["code"] = "Edit %s:\n- %s\n+ %s" % (args.get("file_path") or args.get("path"), str(args.get("old_string") or "")[:500], str(args.get("new_string") or "")[:500])
+            out["code"] = "Edit %s:\n- %s\n+ %s" % (
+                args.get("file_path") or args.get("path"),
+                str(args.get("old_string") or "")[:500],
+                str(args.get("new_string") or "")[:500])
         else:
-            out["code"] = "Multi-edit %s (%d edits)" % (args.get("file_path") or args.get("path"), len(args.get("edits") or []))
+            edits = args.get("edits")
+            n = len(edits) if isinstance(edits, list) else 0
+            out["code"] = "Multi-edit %s (%d edits)" % (args.get("file_path") or args.get("path"), n)
         out["reason"] = out["code"]
         return out
     if name == "bash":
@@ -1163,7 +1559,6 @@ def guard_check(name, args, d):
             out["verdict"] = "approve"
             out["reason"] = pyexec.guard_summary(scan)
         else:
-            out["verdict"] = "auto"
             out["reason"] = "the command only touches paths inside the workspace"
         return out
     if name == "apply_patch":
@@ -1171,37 +1566,56 @@ def guard_check(name, args, d):
         out["code"] = patch_text
         out["reason"] = PA.preview(patch_text)
         return out
+    if name in _DESKTOP_INPUT:
+        # Input injection acts on the local desktop. Moving/scrolling is
+        # harmless enough to run unasked; clicking, typing and key presses
+        # can submit forms and run commands in whatever has focus, so those
+        # ask first (auto mode still skips the prompt).
+        ask = name in ("desktop_click", "desktop_type", "desktop_key")
+        out["guarded"] = True
+        out["verdict"] = "approve" if ask else "auto"
+        out["code"] = name + " " + json.dumps(
+            {k: v for k, v in args.items() if k != "title"}, ensure_ascii=False)[:300]
+        out["reason"] = "controls the local desktop"
+        out["scan"] = {"verdict": out["verdict"], "inside": [], "outside": [],
+                       "env": False, "dynamic": [], "error": None}
+        return out
     if name not in GUARDED_TOOLS and name != "nb_run":
         return out
     commands = ""
     if name == "run_python":
         code = str(args.get("code") or "")
-        commands = str(args.get("commands") or "")
+        raw_commands = args.get("commands")
+        commands = raw_commands if isinstance(raw_commands, str) else ""
+        if isinstance(raw_commands, list):
+            commands = "\n".join(str(x) for x in raw_commands)
     else:
         sess = _sess(d)
         cell = next((c for c in nb_cells(sess) if c.get("id") == str(args.get("id") or "")), None)
         if not cell or cell.get("type") != "code":
             return out
-        if str(cell.get("lang") or "python").lower() != "python":
-            return out
+        lang = str(cell.get("lang") or "python").lower()
         code = str(cell.get("src") or "")
-    if name == "run_python":
-        scan = pyexec.scan_batch("", commands or "", _workspace(d))
-    else:
-        scan = {"verdict": "auto", "inside": [], "outside": [], "env": False,
-                "dynamic": [], "error": None}
+        if lang != "python":
+            # node/bash cells are not statically scanned: always ask
+            out["guarded"] = True
+            out["verdict"] = "approve"
+            out["code"] = code
+            out["reason"] = "a %s notebook cell runs outside the python guardrail" % lang
+            out["scan"] = {"verdict": "approve", "inside": [], "outside": [], "env": False,
+                           "dynamic": [], "error": None}
+            return out
+    # scan the python itself as well as the shell commands: scanning only the
+    # commands let any script reach outside the workspace unasked
+    scan = pyexec.scan_batch(code, commands, _workspace(d))
     out["guarded"] = True
     out["code"] = code
     out["commands"] = commands
     out["scan"] = scan
-    if scan.get("error"):
-        out["verdict"] = "approve"
-        out["reason"] = pyexec.guard_summary(scan)
-    elif scan.get("verdict") == "approve":
+    if scan.get("error") or scan.get("verdict") == "approve":
         out["verdict"] = "approve"
         out["reason"] = pyexec.guard_summary(scan)
     else:
-        out["verdict"] = "auto"
         out["reason"] = "the script only touches paths inside the workspace"
     return out
 
@@ -1213,32 +1627,38 @@ def handle_run_python(args, d):
     The handler answers with JSON so the UI can draw the run step by step.
     ``model_output`` turns that into the readable report the model reads.
     """
-    code = str(args.get("code") or "")
-    commands = str(args.get("commands") or "")
-    filename = args.get("filename") or ""
+    code = args.get("code") if isinstance(args.get("code"), str) else ""
+    raw_commands = args.get("commands")
+    if isinstance(raw_commands, list):
+        commands = "\n".join(str(x) for x in raw_commands)
+    else:
+        commands = raw_commands if isinstance(raw_commands, str) else ""
+    filename = str(args.get("filename") or "")[:120]
     sid = _sid(d)
     if not sid:
         return json.dumps({"error": "no chat open", "steps": [], "report": "error: no chat open"})
+    if len(code) > 1024 * 1024:
+        return json.dumps({"error": "code is larger than 1 MB", "steps": [],
+                           "report": "error: code is larger than 1 MB; write it to a file in parts"})
     if not code.strip() and not pyexec.parse_commands(commands):
         return json.dumps({"error": "give python source in 'code' or shell commands in 'commands'",
                            "steps": [], "report": "error: give python source in 'code' "
                                                   "or shell commands in 'commands'"})
-
     ws = C.ensure_workspace(sid)
     try:
         res = pyexec.run_batch(ws, code=code, filename=filename or None, commands=commands,
-                               on_event=d.get("on_event"), stop_event=d.get("stop_event"))
+                               on_event=_ctx(d).get("on_event"),
+                               stop_event=_ctx(d).get("stop_event"))
     except pyexec.Stopped:
         raise ToolStopped("stopped by user")
-
+    if not isinstance(res, dict):
+        res = {"steps": [], "error": "script runner returned no result"}
     res["auto_approved"] = bool(_ctx(d).get("auto_ran"))
-
     if res.get("script"):
         sess = _sess(d)
         if sess is not None:
-            cell = _store_script_cell(sess, res["script"], code)
+            cell = _store_script_cell(sess, str(res["script"]), code)
             res["cell_id"] = cell["id"]
-
     res["report"] = pyexec.format_report(res)
     return json.dumps(res, ensure_ascii=False)
 
@@ -1262,43 +1682,100 @@ def model_output(name, raw):
     return raw if isinstance(raw, str) else str(raw)
 
 
+def _str_arg(args, key, default="", cap=None):
+    v = args.get(key) if isinstance(args, dict) else None
+    if v is None:
+        return default
+    v = v if isinstance(v, str) else str(v)
+    return v[:cap] if cap else v
+
+
+_NB_MAX_CELLS = 200
+_NB_MAX_SRC = 512 * 1024
+
+
+def nb_cells(sess):
+    """The chat's notebook cells, normalised in place.
+
+    A session record comes from disk and may be hand-edited or from an older
+    version, so anything that is not a list of dicts is dropped rather than
+    crashing every notebook tool (and guard_check) on it."""
+    if not isinstance(sess, dict):
+        return []
+    nb = sess.get("notebook")
+    if not isinstance(nb, dict):
+        nb = {}
+        sess["notebook"] = nb
+    cells = nb.get("cells")
+    if not isinstance(cells, list):
+        cells = []
+        nb["cells"] = cells
+    clean = [c for c in cells if isinstance(c, dict)][:_NB_MAX_CELLS]
+    if len(clean) != len(cells):
+        nb["cells"] = clean
+        cells = clean
+    seen = set()
+    for c in cells:
+        cid = str(c.get("id") or "").strip()
+        if not cid or cid in seen:
+            cid = uuid.uuid4().hex[:8]
+            while cid in seen:
+                cid = uuid.uuid4().hex[:8]
+            c["id"] = cid
+        seen.add(cid)
+        if c.get("type") not in ("code", "note"):
+            c["type"] = "code" if str(c.get("lang") or "") else "note"
+        if not isinstance(c.get("src"), str):
+            c["src"] = str(c.get("src") or "")
+        if not isinstance(c.get("out"), str):
+            c["out"] = str(c.get("out") or "")
+    return cells
+
+
 def _store_script_cell(sess, script_name, code):
     """Remember a script as a notebook cell so it can be re-run with nb_run."""
     cells = nb_cells(sess)
-    name = os.path.splitext(script_name)[0][:40]
+    name = re.sub(r"[^\w-]", "_", os.path.splitext(str(script_name or "script"))[0])[:40] or "script"
+    code = str(code or "")[:_NB_MAX_SRC]
     cell = next((c for c in cells if c.get("name") == name), None)
     if cell is None:
-        cell = {"id": uuid.uuid4().hex[:6], "type": "code", "lang": "python",
+        if len(cells) >= _NB_MAX_CELLS:
+            cells.pop(0)
+        cell = {"id": uuid.uuid4().hex[:8], "type": "code", "lang": "python",
                 "name": name, "src": code, "out": ""}
         cells.append(cell)
     else:
         cell["src"] = code
         cell["type"] = "code"
         cell["lang"] = "python"
+        cell["out"] = ""
     return cell
 
 
 # --------------------------------------------------------------------------
+# Notebook
 # --------------------------------------------------------------------------
 NB_EXT = {"python": ".py", "node": ".js", "bash": ".sh"}
 NB_CMD = {"python": ["python3"], "node": ["node"], "bash": ["bash"]}
 
 
-def nb_cells(sess):
-    if sess is None:
-        return []
-    return sess.setdefault("notebook", {"cells": []}).setdefault("cells", [])
-
-
 def nb_resolve(src, cells):
     """Replace [[cell]] and [[cell:out]] references with the cell's source or output."""
+    by_key = {}
+    for c in cells or []:
+        if not isinstance(c, dict):
+            continue
+        for k in (c.get("name"), c.get("id")):
+            if k:
+                by_key.setdefault(str(k), c)
+
     def sub(m):
-        name, want_out = m.group(1), bool(m.group(2))
-        c = next((x for x in (cells or []) if (x.get("name") or x.get("id")) == name or x.get("id") == name), None)
+        c = by_key.get(m.group(1))
         if c is None:
             return m.group(0)
-        return str(c.get("out", "") if want_out else c.get("src", ""))
-    return re.sub(r"\[\[([\w-]+)(:out)?\]\]", sub, src)
+        return str(c.get("out", "") if m.group(2) else c.get("src", ""))
+
+    return re.sub(r"\[\[([\w-]+)(:out)?\]\]", sub, str(src or ""))[:_NB_MAX_SRC]
 
 
 @register_handler("nb_list")
@@ -1306,8 +1783,9 @@ def handle_nb_list(args, d):
     cells = nb_cells(_sess(d))
     if not cells:
         return "notebook is empty"
-    return json.dumps([{"id": c["id"], "type": c["type"], "lang": c.get("lang", ""),
-                        "name": c.get("name", ""), "preview": str(c.get("src", ""))[:80]}
+    return json.dumps([{"id": c["id"], "type": c["type"], "lang": str(c.get("lang") or ""),
+                        "name": str(c.get("name") or ""),
+                        "preview": str(c.get("src", ""))[:80]}
                        for c in cells], ensure_ascii=False)
 
 
@@ -1315,22 +1793,40 @@ def handle_nb_list(args, d):
 def handle_nb_write(args, d):
     sess = _sess(d)
     if sess is None:
-        return "no chat open"
+        return "error: no chat open"
     cells = nb_cells(sess)
-    cid = str(args.get("id") or "")
-    c = next((x for x in cells if x["id"] == cid), None)
+    cid = _str_arg(args, "id", "", 64).strip()
+    c = next((x for x in cells if x["id"] == cid), None) if cid else None
+    if cid and c is None:
+        return "error: no notebook cell %r; call nb_list, or leave id empty to add a cell" % cid
     if c is None:
-        c = {"id": uuid.uuid4().hex[:6], "type": "note", "lang": "", "src": "", "out": ""}
+        if len(cells) >= _NB_MAX_CELLS:
+            return "error: notebook is full (%d cells); delete a cell first" % _NB_MAX_CELLS
+        c = {"id": uuid.uuid4().hex[:8], "type": "note", "lang": "", "name": "",
+             "src": "", "out": ""}
         cells.append(c)
-    if args.get("type") in ("code", "note"):
-        c["type"] = args["type"]
-    if args.get("lang"):
-        c["lang"] = str(args["lang"]).lower()
+    typ = _str_arg(args, "type", "", 16).strip().lower()
+    if typ:
+        if typ not in ("code", "note"):
+            return "error: cell type must be code or note"
+        c["type"] = typ
+    lang = _str_arg(args, "lang", "", 16).strip().lower()
+    if lang:
+        if lang not in NB_CMD:
+            return "error: lang must be one of " + ", ".join(sorted(NB_CMD))
+        c["lang"] = lang
+        c["type"] = "code"
+    if c["type"] == "code" and str(c.get("lang") or "").lower() not in NB_CMD:
+        c["lang"] = "python"
     if args.get("name") is not None:
-        c["name"] = re.sub(r"[^\w-]", "", str(args["name"]))[:40]
-    if args.get("src") is not None and args["src"] != c.get("src"):
-        c["src"] = str(args["src"])
-        c["out"] = ""
+        c["name"] = re.sub(r"[^\w-]", "", _str_arg(args, "name"))[:40]
+    if args.get("src") is not None:
+        src = args["src"] if isinstance(args["src"], str) else str(args["src"])
+        if len(src) > _NB_MAX_SRC:
+            return "error: cell source is larger than %d KB" % (_NB_MAX_SRC // 1024)
+        if src != c.get("src"):
+            c["src"] = src
+            c["out"] = ""
     return f"cell {c['id']} saved"
 
 
@@ -1338,15 +1834,20 @@ def handle_nb_write(args, d):
 def handle_nb_run(args, d):
     sess = _sess(d)
     if sess is None:
-        return "no chat open"
+        return "error: no chat open"
     cells = nb_cells(sess)
-    cid = str(args.get("id") or "")
+    cid = _str_arg(args, "id", "", 64).strip()
     c = next((x for x in cells if x["id"] == cid), None)
     if not c:
         return "error: no such cell"
     if c.get("type") != "code":
         return "error: only code cells can run"
-    c["out"] = nb_run_cell(c, cells, d=d)
+    try:
+        c["out"] = nb_run_cell(c, cells, d=d)
+    except ToolStopped:
+        raise
+    except Exception as e:
+        c["out"] = "error running cell: %s" % str(e)[:500]
     return c["out"]
 
 
@@ -1354,146 +1855,191 @@ def handle_nb_run(args, d):
 def handle_nb_delete(args, d):
     sess = _sess(d)
     if sess is None:
-        return "no chat open"
+        return "error: no chat open"
     cells = nb_cells(sess)
-    cid = str(args.get("id") or "")
-    cells[:] = [x for x in cells if x["id"] != cid]
+    cid = _str_arg(args, "id", "", 64).strip()
+    kept = [x for x in cells if x["id"] != cid]
+    if len(kept) == len(cells):
+        return "error: no such cell"
+    cells[:] = kept
     return f"cell {cid} deleted"
 
 
 def nb_run_cell(cell, cells=None, timeout=60, d=None):
-    """Execute one notebook cell. Python cells run inside the chat's workspace."""
+    """Execute one notebook cell inside the chat's workspace."""
+    if not isinstance(cell, dict):
+        return "error: no such cell"
     lang = str(cell.get("lang") or "python").lower()
     if lang not in NB_CMD:
         return f"error: cannot run {lang} cells"
-    src = nb_resolve(str(cell.get("src") or ""), cells)
-    if lang == "python":
-        ws = C.ensure_workspace(_sid(d or {}))
-        r = pyexec.run_script(ws, src, None, timeout=timeout or C.PY_TIMEOUT)
-        parts = []
-        if r["stdout"]:
-            parts.append(r["stdout"])
-        if r["stderr"]:
-            parts.append(r["stderr"])
-        parts.append(f"[exit {r['exit_code']}]")
-        if r["files"]:
-            parts.append("[files] " + ", ".join(r["files"]))
-        return "\n".join(parts)[-4000:]
-    import tempfile
-    fd, path = tempfile.mkstemp(suffix=NB_EXT[lang])
-    os.close(fd)
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        timeout = max(1, min(int(float(timeout or 60)), 600))
+    except (TypeError, ValueError, OverflowError):
+        timeout = 60
+    src = nb_resolve(str(cell.get("src") or ""), cells)
+    if not src.strip():
+        return "error: cell is empty"
+    sid = _sid(d or {})
+    ws = C.ensure_workspace(sid) if sid else _workspace(d or {})
+    stop_event = _ctx(d).get("stop_event")
+    if lang == "python":
+        try:
+            r = pyexec.run_batch(ws, code=src, timeout=timeout, stop_event=stop_event)
+        except pyexec.Stopped:
+            raise ToolStopped("stopped by user")
+        if not isinstance(r, dict):
+            return "error: script runner returned no result"
+        report = str(r.get("report") or "")
+        if report:
+            return report[-8000:]
+        st = (r.get("steps") or [{}])[0] if isinstance(r.get("steps"), list) else {}
+        parts = [str(st.get("stdout") or ""), str(st.get("stderr") or "")]
+        parts = [x for x in parts if x]
+        parts.append("[exit %s]" % r.get("exit_code", 0))
+        if r.get("files"):
+            parts.append("[files] " + ", ".join(str(x) for x in r["files"][:50]))
+        return "\n".join(parts)[-8000:]
+    # node/bash: run from a temp file inside the workspace, through the same
+    # process-group runner as bash, so stop/timeout/sandbox all apply and
+    # partial output survives a timeout.
+    exe = shutil.which(NB_CMD[lang][0])
+    if not exe:
+        return "error: %s is not installed" % NB_CMD[lang][0]
+    fd, path = _mkstemp_in(ws)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(src)
-        code, out, err, timed_out = _run_group(NB_CMD[lang] + [path], timeout,
-                                               cwd=os.path.expanduser("~"))
-        if timed_out:
-            return f"timed out after {timeout}s and was stopped"
-        return (out + err)[-4000:] + f"\n[exit {code}]"
+        code, out, err, timed_out = _run_group(
+            [exe, path], timeout, cwd=ws, stop_event=stop_event, sid=sid)
     finally:
         try:
             os.remove(path)
         except OSError:
             pass
+    body = ((out or "") + (err or ""))[-8000:]
+    if timed_out:
+        return (body + "\n" if body else "") + \
+            "timed out after %ss and was stopped" % timeout
+    return body + f"\n[exit {code}]"
 
 
 # --------------------------------------------------------------------------
+# Library
 # --------------------------------------------------------------------------
 @register_handler("list_library")
 def handle_list_library(args, d):
-    L = W.library_list(_sid(d))
-    return "\n".join(f"{x['id']}  {x['name']}  ({x['size']} bytes)" for x in L) or "library is empty"
+    rows = W.library_list(_sid(d))
+    out = []
+    for x in rows[:200] if isinstance(rows, list) else []:
+        if isinstance(x, dict):
+            out.append("%s  %s  (%s bytes)" % (x.get("id", ""), x.get("name", "untitled"),
+                                               x.get("size", 0)))
+    return "\n".join(out) or "library is empty"
 
 
 @register_handler("read_library")
 def handle_read_library(args, d):
-    x = W.library_load(_sid(d), str(args.get("id") or ""))
-    return x["text"][:12000] if x else "error: no such file"
+    lid = _str_arg(args, "id", "", 64).strip()
+    if not lid:
+        return "error: read_library needs id (from list_library)"
+    x = W.library_load(_sid(d), lid)
+    if not isinstance(x, dict):
+        return "error: no such library file"
+    text = str(x.get("text") or "")
+    if len(text) > 12000:
+        text = text[:12000] + "\n... (truncated at 12000 chars)"
+    return text or "(empty library file)"
 
 
 @register_handler("save_to_library")
 def handle_save_to_library(args, d):
+    name = _str_arg(args, "name", "", 120).strip()
+    content = args.get("content")
+    if not name:
+        return "error: save_to_library needs name"
+    if not isinstance(content, str) or not content:
+        return "error: save_to_library needs content as text"
     try:
-        return f"saved as library:{W.library_save(_sid(d), args.get('name', ''), args.get('content', ''))}"
+        return f"saved as library:{W.library_save(_sid(d), name, content)}"
     except ValueError as e:
         return f"error: {e}"
 
 
 # --------------------------------------------------------------------------
+# Memory
 # --------------------------------------------------------------------------
 @register_handler("remember")
 def handle_remember(args, d):
-    return C.mem_add(args.get("fact"), args.get("category") or "general", "agent")
+    return C.mem_add(_str_arg(args, "fact", "", 2000),
+                     _str_arg(args, "category", "", 80) or "general", "agent")
 
 
 @register_handler("update_memory")
 def handle_update_memory(args, d):
-    return C.mem_update(str(args.get("id") or ""), args.get("fact"))
+    return C.mem_update(_str_arg(args, "id", "", 64).strip(),
+                        _str_arg(args, "fact", "", 2000))
 
 
 @register_handler("search_memory")
 def handle_search_memory(args, d):
-    return C.mem_search(args.get("query"))
+    q = _str_arg(args, "query", "", 300).strip()
+    if not q:
+        return "error: search_memory needs query"
+    return C.mem_search(q)
 
 
 @register_handler("forget")
 def handle_forget(args, d):
-    return C.mem_forget(str(args.get("id") or ""))
+    return C.mem_forget(_str_arg(args, "id", "", 64).strip())
+
 
 @register_handler("memory_list")
 def handle_memory_list(args, d):
-    return "\n".join(C.mem_areas())
+    return "\n".join(C.mem_areas()) or "(no memory areas)"
+
 
 @register_handler("memory_read")
 def handle_memory_read(args, d):
-    try: return C.mem_area_read(args.get("area"))[:12000] or "(empty memory area)"
-    except ValueError as e: return "error: " + str(e)
+    try:
+        text = C.mem_area_read(_str_arg(args, "area", "", 80))
+    except ValueError as e:
+        return "error: " + str(e)
+    if len(text) > 12000:
+        text = text[:12000] + "\n... (truncated at 12000 chars)"
+    return text or "(empty memory area)"
+
 
 @register_handler("memory_write")
 def handle_memory_write(args, d):
-    try: return C.mem_area_write(args.get("area"), args.get("content"), str(args.get("append") or "").lower() == "true")
-    except ValueError as e: return "error: " + str(e)
+    content = args.get("content")
+    if not isinstance(content, str):
+        return "error: memory_write needs content as text"
+    try:
+        return C.mem_area_write(_str_arg(args, "area", "", 80), content,
+                                _bool_arg(args.get("append")))
+    except ValueError as e:
+        return "error: " + str(e)
 
 
 # --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
-@register_handler("ui_get")
-def handle_ui_get(args, d):
-    return json.dumps({"tokens": C.ui_theme(), "custom_css": C.ui_custom_css()})[:8000]
-
-
-@register_handler("ui_set_color")
-def handle_ui_set_color(args, d):
-    return C.ui_set_color(args.get("token"), args.get("dark"), args.get("light"))
-
-
-@register_handler("ui_set_css")
-def handle_ui_set_css(args, d):
-    return C.ui_set_css(args.get("css"), False)
-
-
-@register_handler("ui_append_css")
-def handle_ui_append_css(args, d):
-    return C.ui_set_css(args.get("css"), True)
-
-
-# --------------------------------------------------------------------------
+# Web
 # --------------------------------------------------------------------------
 def _run_stoppable(fn, stop_event, poll=0.05):
-    """Run fn() in a background thread; return its result, but notice a stop within `poll`
-    seconds instead of waiting for fn's own timeout. web_search and render_page can otherwise
-    run past a minute (chained provider fallbacks, a 25s Playwright goto) with no way to
-    interrupt them — fetch_page already did this; this gives the other two the same escape
-    hatch. The abandoned thread is left to finish on its own; its result is discarded.
-    Raises ToolStopped. Any other exception from fn() is re-raised as-is."""
+    """Run fn() in a background thread; notice a stop within `poll` seconds
+    instead of waiting for fn's own timeout. The abandoned thread is left to
+    finish on its own; its result is discarded. Raises ToolStopped."""
     if stop_event is None:
         return fn()
+    if stop_event.is_set():
+        raise ToolStopped("stopped by user")
     box = {}
+
     def _worker():
         try:
             box["v"] = fn()
-        except Exception as e:
+        except BaseException as e:  # re-raised on the calling thread below
             box["exc"] = e
+
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
     while t.is_alive():
@@ -1505,121 +2051,235 @@ def _run_stoppable(fn, stop_event, poll=0.05):
     return box.get("v")
 
 
+def _record_sources(d, rows):
+    """Add search/fetch results to the session source list; return url -> n."""
+    sess = _sess(d)
+    nums = {}
+    if sess is None:
+        return nums
+    srcs = sess.get("sources")
+    if not isinstance(srcs, list):
+        srcs = []
+        sess["sources"] = srcs
+    srcs[:] = [x for x in srcs if isinstance(x, dict) and x.get("url")][-200:]
+    for i, x in enumerate(srcs, 1):
+        x["n"] = i
+        nums[str(x["url"])] = i
+    for title, url, snippet in rows:
+        if not url or url in nums or len(srcs) >= 200:
+            continue
+        srcs.append({"n": len(srcs) + 1, "title": str(title or url)[:300],
+                     "url": url, "snippet": str(snippet or "")[:500]})
+        nums[url] = len(srcs)
+    return nums
+
+
 @register_handler("web_search")
 def handle_web_search(args, d):
-    stop_event = d.get("stop_event")
-    hits = _run_stoppable(lambda: S.web_search(args.get("query", ""), int(args.get("count") or 6)), stop_event)
-    if not hits:
-        return "no results"
-    sess = _sess(d)
-    srcs = sess.setdefault("sources", []) if sess is not None else []
-    seen = {x["url"] for x in srcs}
-    for h in hits:
-        if h["url"] in seen:
+    q = _str_arg(args, "query", "", 500).strip()
+    if not q:
+        return "error: web_search needs query"
+    count = _int_arg(args, "count", 6, 1, 20)
+    try:
+        hits = _run_stoppable(lambda: S.web_search(q, count),
+                              _ctx(d).get("stop_event"))
+    except ToolStopped:
+        raise
+    except Exception as e:
+        return "error: web_search failed: %s" % str(e)[:500]
+    rows = []
+    for h in hits if isinstance(hits, list) else []:
+        if not isinstance(h, dict):
             continue
-        seen.add(h["url"])
-        srcs.append({"n": len(srcs) + 1, "title": h["title"], "url": h["url"], "snippet": h["snippet"]})
-    out = []
-    for i, h in enumerate(hits):
-        num = next((x["n"] for x in srcs if x["url"] == h["url"]), i + 1)
-        out.append(f"[{num}] {h['title']}\n{h['url']}\n{h['snippet']}".strip())
-    return "\n\n".join(out)
+        url = str(h.get("url") or "").strip()
+        if not url:
+            continue
+        rows.append((str(h.get("title") or url)[:300], url[:2000],
+                     str(h.get("snippet") or "")[:1000]))
+        if len(rows) >= count:
+            break
+    if not rows:
+        return "no results"
+    nums = _record_sources(d, rows)
+    return "\n\n".join("[%d] %s\n%s\n%s" % (nums.get(url, i + 1), title, url, snip)
+                       for i, (title, url, snip) in enumerate(rows)).strip()
+
+
+def _local_path(raw, d):
+    """Resolve a local path / file:// URL from a tool arg, or None if remote."""
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low.startswith("file://"):
+        rest = raw[7:]
+        if rest.startswith("localhost/"):
+            rest = rest[len("localhost"):]
+        elif not rest.startswith("/"):
+            return None  # file://host/path is not a local path we can trust
+        from urllib.parse import unquote
+        raw = unquote(rest)
+    elif "://" in raw:
+        return None
+    p = os.path.expanduser(raw)
+    if not os.path.isabs(p):
+        p = os.path.join(_workspace(d), p)
+    return os.path.realpath(p)
+
+
+def _inside_ws(path, d):
+    ws = os.path.realpath(_workspace(d))
+    return path == ws or path.startswith(ws + os.sep)
+
+
+def _shot_name(raw, default_ext=".png"):
+    name = os.path.basename(str(raw or "").strip())
+    name = re.sub(r"[^\w.-]+", "_", name).strip("._")[:80]
+    if not name:
+        name = "screenshot-" + uuid.uuid4().hex[:8] + default_ext
+    elif not name.lower().endswith((".png", ".jpg", ".jpeg")):
+        name += default_ext
+    return name
 
 
 @register_handler("fetch_page")
 def handle_fetch_page(args, d):
-    url = str(args.get("url") or args.get("path") or "").strip()
+    url = _str_arg(args, "url", "", 4000).strip() or _str_arg(args, "path", "", 4000).strip()
     if not url:
         return "error: fetch_page needs 'url' (or a local path)"
-    if "://" not in url:
-        p = os.path.expanduser(url)
-        if not os.path.isabs(p):
-            p = os.path.join(_workspace(d) or os.getcwd(), p)
-        url = "file://" + os.path.abspath(p)
+    sid = _sid(d)
+    ws = C.ensure_workspace(sid) if sid else _workspace(d)
     shot = args.get("screenshot")
-    screenshot_path = None
-    if shot:
-        sid = _sid(d)
-        ws = C.ensure_workspace(sid) if sid else (_workspace(d) or os.getcwd())
-        if isinstance(shot, str) and shot.lower() not in ("1", "true", "yes", "on"):
-            name = os.path.basename(shot) or "page.png"
-        else:
-            name = "screenshot-" + uuid.uuid4().hex[:8] + ".png"
-        if not name.lower().endswith(".png"):
-            name += ".png"
-        screenshot_path = os.path.join(ws, name)
-    stop_event = d.get("stop_event")
-    def _do_fetch():
-        if screenshot_path:
+    want_shot = _bool_arg(shot) or (isinstance(shot, str) and shot.strip()
+                                    and shot.strip().lower() not in ("0", "false", "no", "off"))
+    shot_path = os.path.join(ws, _shot_name(shot if isinstance(shot, str) else "")) \
+        if want_shot else None
+    local = _local_path(url, d)
+    stop_event = _ctx(d).get("stop_event")
+
+    def _fetch_local():
+        if not os.path.isfile(local):
+            raise ValueError("no such local file: %s" % url)
+        if os.path.getsize(local) > 4 * 1024 * 1024:
+            raise ValueError("local file is larger than 4 MB; use read_file instead")
+        with open(local, "rb") as f:
+            raw = f.read(4 * 1024 * 1024)
+        if b"\x00" in raw[:8192]:
+            raise ValueError("that looks like a binary file; use read_file instead")
+        body = raw.decode("utf-8", "replace")
+        title = os.path.basename(local)
+        m = re.search(r"(?is)<title[^>]*>(.*?)</title>", body)
+        if m:
+            import html as _html
+            title = _html.unescape(re.sub(r"<[^>]+>", "", m.group(1))).strip() or title
+        text = S.html_to_text(body) if "<" in body[:2000] and ">" in body[:2000] else body
+        doc = {"url": "file://" + local, "title": title, "text": text[:12000],
+               "backend": "local file", "screenshot": ""}
+        if shot_path:
+            # render.py always writes JPEG; keep the name honest
+            jpg = os.path.splitext(shot_path)[0] + ".jpg"
             try:
-                return S.fetch_page_playwright(url, screenshot_path=screenshot_path)
+                r = RN.render_page_playwright(url=local, screenshot_path=jpg,
+                                              allow_local=True)
+                if isinstance(r, dict) and r.get("screenshot_ok"):
+                    doc["screenshot"] = jpg
+                    if str(r.get("text") or "").strip():
+                        doc["text"] = str(r["text"])[:12000]
+                    doc["backend"] = "local file (rendered)"
+                else:
+                    doc["note"] = "screenshot requested but the render produced no image"
+            except Exception as e:
+                doc["note"] = "screenshot requested but render failed: %s" % str(e)[:200]
+        return doc
+
+    def _do_fetch():
+        if local is not None:
+            return _fetch_local()
+        if shot_path:
+            try:
+                return S.fetch_page_playwright(url, screenshot_path=shot_path)
             except Exception:
                 doc = S.fetch_page(url)
-                doc["screenshot"] = ""
-                doc["note"] = "screenshot requested but playwright render failed; returned fallback text"
+                if isinstance(doc, dict):
+                    doc = dict(doc)
+                    doc["screenshot"] = ""
+                    doc["note"] = ("screenshot requested but playwright render failed; "
+                                   "returned fallback text")
                 return doc
         return S.fetch_page(url)
+
     try:
-        doc = _run_stoppable(_do_fetch, stop_event) or {}
+        doc = _run_stoppable(_do_fetch, stop_event)
     except ToolStopped:
         raise
     except Exception as e:
-        return f"error: fetch_page failed: {e}"
-    sess = _sess(d)
-    if sess is not None:
-        srcs = sess.setdefault("sources", [])
-        if not any(x["url"] == doc["url"] for x in srcs):
-            srcs.append({"n": len(srcs) + 1, "title": doc["title"] or doc["url"],
-                         "url": doc["url"], "snippet": ""})
-    head = f"# {doc.get('title') or doc.get('url','')}\n{doc.get('url','')}\nbackend: {doc.get('backend','')}"
+        return "error: fetch_page failed: %s" % str(e)[:500]
+    if not isinstance(doc, dict):
+        return "error: fetch_page returned no result"
+    doc_url = str(doc.get("url") or url)[:2000]
+    title = str(doc.get("title") or doc_url)[:300]
+    _record_sources(d, [(title, doc_url, "")])
+    head = "# %s\n%s\nbackend: %s" % (title, doc_url, str(doc.get("backend") or ""))
     if doc.get("screenshot"):
-        head += f"\nscreenshot: {doc['screenshot']}"
+        head += "\nscreenshot: %s" % doc["screenshot"]
     if doc.get("note"):
-        head += f"\nnote: {doc['note']}"
-    return head + "\n\n" + str(doc.get("text", ""))
+        head += "\nnote: %s" % str(doc["note"])[:500]
+    return head + "\n\n" + str(doc.get("text") or "")[:12000]
 
 
 @register_handler("render_page")
 def handle_render_page(args, d):
     sid = _sid(d)
-    ws = C.ensure_workspace(sid) if sid else (_workspace(d) or os.getcwd())
-    url = args.get("url")
+    ws = C.ensure_workspace(sid) if sid else _workspace(d)
+    url = _str_arg(args, "url", "", 4000).strip()
     html = args.get("html")
-    width = int(args.get("width") or 1280)
-    height = int(args.get("height") or 800)
-    full_page = str(args.get("full_page") or "").lower() in ("1", "true", "yes", "on")
-    try:
-        wait_ms = int(args.get("wait_ms") or 1000)
-    except (TypeError, ValueError):
-        wait_ms = 1000
-    name = args.get("filename")
-    if isinstance(name, str) and name.strip() and name.lower() not in ("1", "true", "yes", "on"):
-        shot_name = os.path.basename(name)
-    else:
-        shot_name = "render-" + uuid.uuid4().hex[:8] + ".jpg"
-    if not shot_name.lower().endswith((".jpg", ".jpeg", ".png")):
-        shot_name += ".jpg"
-    shot_path = os.path.join(ws, shot_name)
-    stop_event = d.get("stop_event")
+    if html is not None and not isinstance(html, str):
+        html = str(html)
+    if html is not None and len(html) > 1024 * 1024:
+        return "error: html is larger than 1 MB"
+    if not url and not (html or "").strip():
+        return "error: render_page needs url or html"
+    local = _local_path(url, d) if url else None
+    allow_local = False
+    if local is not None:
+        # execute_tool already refused outside-workspace paths when that
+        # setting is off; allow_local is only for a path we resolved here.
+        allow_local = True
+        url = local
+    name = _shot_name(_str_arg(args, "filename", "", 120), ".jpg")
+    shot_path = os.path.join(ws, os.path.splitext(name)[0] + ".jpg")
     try:
         doc = _run_stoppable(lambda: RN.render_page_playwright(
-            url=url, html=html, width=width, height=height,
-            full_page=full_page, wait_ms=wait_ms, screenshot_path=shot_path), stop_event)
+            url=url or None, html=html,
+            width=_int_arg(args, "width", 1280, 200, 3840),
+            height=_int_arg(args, "height", 800, 200, 2160),
+            full_page=_bool_arg(args.get("full_page")),
+            wait_ms=_int_arg(args, "wait_ms", 1000, 0, 10000),
+            screenshot_path=shot_path, allow_local=allow_local),
+            _ctx(d).get("stop_event"))
     except ToolStopped:
         raise
     except Exception as e:
-        return "error: render_page failed: " + str(e)
-    lines = [f"# render: {doc.get('url') or url or '(inline html)'}"]
-    if doc.get("errors"):
+        return "error: render_page failed: " + str(e)[:500]
+    if not isinstance(doc, dict):
+        return "error: render_page returned no result"
+    lines = ["# render: %s" % str(doc.get("url") or url or "(inline html)")[:500]]
+    if doc.get("title"):
+        lines.append("title: %s" % str(doc["title"])[:300])
+    if doc.get("screenshot_ok") and doc.get("screenshot_path"):
+        lines.append("screenshot: %s" % doc["screenshot_path"])
+    errors = doc.get("errors") if isinstance(doc.get("errors"), list) else []
+    if errors:
         lines.append("\nPAGE ERRORS:")
-        for e in doc["errors"]:
-            lines.append("  - " + str(e))
-    console = doc.get("console") or []
+        lines.extend("  - " + str(e)[:500] for e in errors[:30])
+    console = doc.get("console") if isinstance(doc.get("console"), list) else []
     if console:
-        lines.append("\nCONSOLE (" + str(len(console)) + "):")
+        lines.append("\nCONSOLE (%d):" % len(console))
         for c in console[:60]:
-            lines.append("  [" + str(c.get("type", "log")) + "] " + str(c.get("text", "")))
-    text = (doc.get("text") or "").strip()
+            if isinstance(c, dict):
+                lines.append("  [%s] %s" % (str(c.get("type") or "log")[:20],
+                                            str(c.get("text") or "")[:500]))
+    text = str(doc.get("text") or "").strip()
     if text:
         lines.append("\nVISIBLE TEXT (truncated):")
         lines.append(text[:6000])
@@ -1628,235 +2288,101 @@ def handle_render_page(args, d):
 
 @register_handler("knowledge_search")
 def handle_knowledge_search(args, d):
-    hits = kb_search(args.get("query", ""), args.get("collection", ""))
-    return "\n\n".join(f"[{i+1}] {x['source']} (collection: {x['collection']})\n{x['body']}"
-                       for i, x in enumerate(hits)) or "No matching passages in the local knowledge base."
+    q = _str_arg(args, "query", "", 500).strip()
+    if not q:
+        return "error: knowledge_search needs query"
+    hits = kb_search(q, _str_arg(args, "collection", "", 80).strip())
+    out = []
+    for i, x in enumerate(hits if isinstance(hits, list) else [], 1):
+        if not isinstance(x, dict):
+            continue
+        out.append("[%d] %s (collection: %s)\n%s" % (
+            i, str(x.get("source") or "document")[:200],
+            str(x.get("collection") or "default")[:80],
+            str(x.get("body") or "")[:2000]))
+    return "\n\n".join(out) or "No matching passages in the local knowledge base."
 
 
 @register_handler("current_time")
 def handle_current_time(args, d):
-    return datetime.datetime.now().isoformat()
+    now = datetime.datetime.now().astimezone()
+    return "%s\n%s" % (now.strftime("%A %d %B %Y, %H:%M:%S"), now.isoformat())
 
 
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
-
-def _create_jwt_for_calendar(service_account_key):
-    """Create a signed JWT for Google service account authentication."""
-    import base64, json, hashlib, hmac, time
-    
-    header = {"alg": "RS256", "typ": "JWT"}
-    
-    now = int(time.time())
-    payload = {
-        "iss": service_account_key["client_email"],
-        "scope": "https://www.googleapis.com/auth/calendar.readonly",
-        "aud": "https://oauth2.googleapis.com/token",
-        "exp": now + 3600,
-        "iat": now
-    }
-    
-    header_b64 = base64.urlsafe_b64encode(json.dumps(header).encode()).rstrip(b'=')
-    payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b'=')
-    
-    import subprocess
-    message = header_b64 + b'.' + payload_b64
-    
-    try:
-        result = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", "/dev/stdin"],
-            input=service_account_key["private_key"].encode(),
-            capture_output=True,
-            text=False,
-            timeout=5
-        )
-        if result.returncode != 0:
-            return None
-        
-        from base64 import urlsafe_b64encode
-        
-        key_file = "/tmp/jwt_key_temp"
-        with open(key_file, 'w') as f:
-            f.write(service_account_key["private_key"])
-        
-        result = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", key_file],
-            input=message,
-            capture_output=True,
-            timeout=5
-        )
-        os.remove(key_file)
-        
-        if result.returncode != 0:
-            return None
-            
-        signature_b64 = base64.urlsafe_b64encode(result.stdout).rstrip(b'=')
-        jwt = (header_b64 + b'.' + payload_b64 + b'.' + signature_b64).decode()
-        return jwt
-    except Exception as e:
-        return None
-
-
-def _get_calendar_access_token(service_account_key):
-    """Exchange JWT for access token."""
-    jwt = _create_jwt_for_calendar(service_account_key)
-    if not jwt:
-        return None
-    
-    data = urllib.parse.urlencode({
-        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-        "assertion": jwt
-    }).encode()
-    
-    try:
-        req = urllib.request.Request(
-            "https://oauth2.googleapis.com/token",
-            data=data,
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            result = json.loads(resp.read())
-            return result.get("access_token")
-    except Exception as e:
-        return None
-
-
-@register_handler("get_calendar_events")
-def handle_get_calendar_events(args, d):
-    """Fetch upcoming calendar events using the firebase service account."""
-    days = int(args.get("days", "7"))
-    days = min(max(1, days), 90)
-    
-    try:
-        sa_path = None
-        for path in ["firebase-sa.json", "../firebase-sa.json", os.path.expanduser("~/web ui/firebase-sa.json")]:
-            if os.path.exists(path):
-                sa_path = path
-                break
-        
-        if not sa_path:
-            return "error: firebase-sa.json not found"
-        
-        with open(sa_path) as f:
-            sa_key = json.load(f)
-    except Exception as e:
-        return f"error: could not load firebase service account credentials: {str(e)}"
-    
-    access_token = _get_calendar_access_token(sa_key)
-    if not access_token:
-        return "error: could not obtain access token for calendar api"
-    
-    calendar_id = "ekqk1nbdusr1baon1ic42oeeik@group.calendar.google.com"
-    
-    now = datetime.datetime.utcnow()
-    start_time = now.isoformat() + "Z"
-    end_time = (now + datetime.timedelta(days=days)).isoformat() + "Z"
-    
-    try:
-        url = f"https://www.googleapis.com/calendar/v3/calendars/{urllib.parse.quote(calendar_id)}/events?timeMin={urllib.parse.quote(start_time)}&timeMax={urllib.parse.quote(end_time)}&singleEvents=true&orderBy=startTime&maxResults=50"
-        
-        req = urllib.request.Request(url)
-        req.add_header("Authorization", f"Bearer {access_token}")
-        
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            result = json.loads(resp.read())
-    except Exception as e:
-        return f"error: failed to fetch calendar events: {str(e)}"
-    
-    events = result.get("items", [])
-    if not events:
-        return f"no formula 1 events scheduled for the next {days} days"
-    
-    output = f"upcoming formula 1 events (next {days} days):\n\n"
-    for event in events:
-        title = event.get("summary", "(no title)")
-        start = event.get("start", {})
-        end = event.get("end", {})
-        
-        start_time = start.get("dateTime") or start.get("date", "")
-        end_time = end.get("dateTime") or end.get("date", "")
-        
-        try:
-            if "T" in start_time:
-                start_dt = datetime.datetime.fromisoformat(start_time.replace("Z", "+00:00"))
-                start_str = start_dt.strftime("%a %b %d, %I:%M %p")
-            else:
-                start_str = f"{start_time} (all day)"
-        except (ValueError, TypeError):
-            start_str = start_time
-        
-        description = event.get("description", "")
-        desc_preview = (description[:100] + "...") if len(description) > 100 else description
-        
-        output += f"• {title}\n  {start_str}\n"
-        if desc_preview:
-            output += f"  {desc_preview}\n"
-        output += "\n"
-    
-    return output
 def _plan_steps(raw):
-    """Accept a JSON array or a newline separated list of steps."""
-    raw = str(raw or "").strip()
-    if not raw:
-        return []
-    if raw.startswith("["):
-        try:
-            arr = json.loads(raw)
-            if isinstance(arr, list):
-                return [str(x).strip()[:120] for x in arr if str(x).strip()][:12]
-        except ValueError:
-            pass
+    """Accept a list, a JSON array string, or a newline separated list."""
+    if isinstance(raw, (list, tuple)):
+        items = [str(x) for x in raw]
+    else:
+        raw = str(raw or "")[:8000].strip()
+        if not raw:
+            return []
+        items = None
+        if raw.startswith("["):
+            try:
+                arr = json.loads(raw)
+                if isinstance(arr, list):
+                    items = [str(x) for x in arr]
+            except ValueError:
+                pass
+        if items is None:
+            items = raw.splitlines()
     out = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in items:
+        line = re.sub(r"\s+", " ", str(line)).strip()
         line = re.sub(r"^\[[ xX~]\]\s*", "", line)
         line = re.sub(r"^[-*\u2022]\s*", "", line)
-        line = re.sub(r"^\d+[.)]\s*", "", line)
-        line = line.strip()
+        line = re.sub(r"^\d+[.)]\s*", "", line).strip()
         if line:
             out.append(line[:120])
-    return out[:12]
+        if len(out) >= 12:
+            break
+    return out
 
 
 def _plan_current(raw, steps):
     """Which step we are on: a number, or the text of a step."""
-    raw = str(raw or "").strip()
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, (int, float)):
+        n = int(raw)
+        return n if 1 <= n <= len(steps) else 0
+    raw = str(raw or "").strip()[:200]
     if not raw:
         return 0
-    m = re.search(r"\d+", raw)
-    if m:
-        n = int(m.group(0))
+    if re.fullmatch(r"\d+", raw):
+        n = int(raw)
         return n if 1 <= n <= len(steps) else 0
     low = raw.lower()
-    for i, s in enumerate(steps):
-        if low in s.lower() or (len(s) > 3 and s.lower() in low):
+    for i, step in enumerate(steps):
+        if low in step.lower() or (len(step) > 3 and step.lower() in low):
             return i + 1
+    m = re.search(r"\bstep\s+(\d+)\b", low)
+    if m:
+        n = int(m.group(1))
+        return n if 1 <= n <= len(steps) else 0
     return 0
 
 
 @register_handler("update_plan")
 def handle_update_plan(args, d):
     """Publish the plan the user sees as a progress slider."""
-    sess = _sess(d)
     steps = _plan_steps(args.get("steps"))
     if not steps:
         return "error: give the plan steps, one per line"
     current = _plan_current(args.get("current"), steps)
-    status = str(args.get("status") or "").strip().lower() or "in_progress"
+    status = _str_arg(args, "status", "", 32).strip().lower() or "in_progress"
     if status not in ("in_progress", "done", "blocked"):
         status = "in_progress"
     if status == "done":
         current = len(steps)
-    note = str(args.get("note") or "")[:200]
-    plan = {"steps": steps, "current": current, "status": status, "note": note, "updated": C.ms()}
+    note = _str_arg(args, "note", "", 200)
+    plan = {"steps": steps, "current": current, "status": status,
+            "note": note, "updated": C.ms()}
+    sess = _sess(d)
     if sess is not None:
         sess["plan"] = plan
-        try:
-            sess["todos"] = _todos_from_plan(plan)
-        except Exception:
-            pass
+        sess["todos"] = _todos_from_plan(plan)
     _emit(d, {"t": "plan", **plan})
     where = f"step {current} of {len(steps)}" if current else "not started yet"
     out = f"plan updated — {where}" + (f": {note}" if note else "")
@@ -1871,140 +2397,248 @@ def handle_update_plan(args, d):
 def handle_rename_chat(args, d):
     sess = _sess(d)
     if sess is None:
-        return "no chat to rename"
+        return "error: no chat to rename"
     if sess.get("auto_titled"):
         return "this chat was already named"
-    t = re.sub(r"\s+", " ", str(args.get("title") or "")).strip().strip("\"'").rstrip(".!?")[:60].strip()
+    t = re.sub(r"\s+", " ", _str_arg(args, "title", "", 200)).strip()
+    t = t.strip("\"'").rstrip(".!?")[:60].strip()
     if not t:
-        return "empty title, chat not renamed"
+        return "error: empty title, chat not renamed"
     sess["title"] = t
     sess["auto_titled"] = True
     return "chat renamed to: " + t
 
 
 # --------------------------------------------------------------------------
+# Knowledge base (sqlite FTS5)
 # --------------------------------------------------------------------------
-def kb_init():
+_KB_LOCK = threading.Lock()
+
+
+def _kb_connect():
     import sqlite3
-    db = sqlite3.connect(C.KB_DB)
-    db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(collection UNINDEXED, source UNINDEXED, body, tokenize='unicode61')")
-    db.commit()
-    db.close()
+    os.makedirs(os.path.dirname(os.path.abspath(C.KB_DB)) or ".", exist_ok=True)
+    db = sqlite3.connect(C.KB_DB, timeout=10)
+    db.execute("PRAGMA busy_timeout=10000")
+    return db
+
+
+def kb_init():
+    """Create the FTS table if needed. Never raises: a broken knowledge base
+    must not stop the backend importing."""
+    try:
+        with _KB_LOCK:
+            db = _kb_connect()
+            try:
+                db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5("
+                           "collection UNINDEXED, source UNINDEXED, body, "
+                           "tokenize='unicode61')")
+                db.commit()
+            finally:
+                db.close()
+        return True
+    except Exception:
+        return False
 
 
 def kb_add(name, text, collection="default"):
-    import sqlite3
+    """Index a document, replacing any earlier copy under the same
+    collection+name so re-uploading a file does not duplicate it."""
     text = str(text or "")[:2_000_000]
     name = str(name or "document")[:200]
-    parts = [text[i:i + 1800] for i in range(0, len(text), 1400)] or [""]
-    db = sqlite3.connect(C.KB_DB)
-    db.executemany("INSERT INTO chunks(collection,source,body) VALUES(?,?,?)",
-                   [(collection[:80], name, x) for x in parts])
-    db.commit()
-    db.close()
+    collection = str(collection or "default")[:80]
+    parts = [text[i:i + 1800] for i in range(0, len(text), 1400) if text[i:i + 1800].strip()]
+    if not parts:
+        return 0
+    if not kb_init():
+        raise RuntimeError("knowledge base is unavailable")
+    with _KB_LOCK:
+        db = _kb_connect()
+        try:
+            db.execute("DELETE FROM chunks WHERE collection=? AND source=?",
+                       (collection, name))
+            db.executemany("INSERT INTO chunks(collection,source,body) VALUES(?,?,?)",
+                           [(collection, name, x) for x in parts])
+            db.commit()
+        finally:
+            db.close()
     return len(parts)
 
 
 def kb_search(q, collection=""):
     import sqlite3
     q = str(q or "").strip()[:300]
-    if not q:
-        return []
+    collection = str(collection or "")[:80]
     terms = re.findall(r"[\w-]+", q)
     if not terms:
         return []
-    expr = " OR ".join('"' + t.replace('"', '') + '"' for t in terms[:12])
-    db = sqlite3.connect(C.KB_DB)
+    expr = " OR ".join('"' + t.replace('"', "") + '"' for t in terms[:12])
+    if not kb_init():
+        return []
+    db = _kb_connect()
     db.row_factory = sqlite3.Row
     try:
         if collection:
-            rows = db.execute("SELECT collection,source,body,bm25(chunks) score FROM chunks WHERE chunks MATCH ? AND collection=? ORDER BY score LIMIT 8", (expr, collection)).fetchall()
+            rows = db.execute(
+                "SELECT collection,source,body,bm25(chunks) score FROM chunks "
+                "WHERE chunks MATCH ? AND collection=? ORDER BY score LIMIT 8",
+                (expr, collection)).fetchall()
         else:
-            rows = db.execute("SELECT collection,source,body,bm25(chunks) score FROM chunks WHERE chunks MATCH ? ORDER BY score LIMIT 8", (expr,)).fetchall()
-    except sqlite3.OperationalError:
+            rows = db.execute(
+                "SELECT collection,source,body,bm25(chunks) score FROM chunks "
+                "WHERE chunks MATCH ? ORDER BY score LIMIT 8", (expr,)).fetchall()
+    except sqlite3.Error:
         rows = []
-    db.close()
+    finally:
+        db.close()
     return [dict(x) for x in rows]
 
 
 # --------------------------------------------------------------------------
+# Connectors and MCP tools
 # --------------------------------------------------------------------------
+_CONNECTOR_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+
+
 def call_connector(slug, payload):
+    slug = str(slug or "")[:64]
     fd = feature_data()
-    x = next((z for z in fd["connectors"]
-              if connector_slug(z.get("name", "")) == slug and z.get("enabled")), None)
+    x = next((z for z in fd.get("connectors", [])
+              if isinstance(z, dict) and connector_slug(z.get("name", "")) == slug
+              and z.get("enabled")), None)
     if not x or not valid_connector_url(x.get("url", "")):
         return "error: connector is unavailable or has an invalid HTTPS URL"
-    raw = str(payload or "{}")
-    try:
-        data = json.loads(raw)
-    except Exception:
-        return "error: payload must be valid JSON"
+    if isinstance(payload, dict):
+        data = payload
+    else:
+        raw = str(payload or "{}")
+        if len(raw) > 256 * 1024:
+            return "error: connector payload is larger than 256 KB"
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return "error: payload must be valid JSON"
     body = json.dumps(data).encode()
+    if len(body) > 256 * 1024:
+        return "error: connector payload is larger than 256 KB"
+    method = str(x.get("method") or "POST").upper()
+    if method not in _CONNECTOR_METHODS:
+        return "error: connector method %r is not allowed" % method[:20]
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    token = str(x.get("token") or "")
+    token = str(x.get("token") or "")[:4096]
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(x["url"], data=body, headers=headers,
-                                 method=str(x.get("method") or "POST").upper())
+    req = urllib.request.Request(str(x["url"]), data=None if method == "GET" else body,
+                                 headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=25) as response:
-            return "HTTP " + str(response.status) + "\n" + response.read(8000).decode("utf-8", "replace")
+        with _checked_opener().open(req, timeout=25) as response:
+            raw = response.read(8001)
+            status = response.status
     except urllib.error.HTTPError as e:
-        return "HTTP " + str(e.code) + "\n" + e.read(8000).decode("utf-8", "replace")
+        try:
+            raw = e.read(8001)
+        except Exception:
+            raw = b""
+        status = e.code
     except Exception as e:
-        return f"error: {e}"
+        return "error: connector request failed: %s" % str(e)[:500]
+    text = raw[:8000].decode("utf-8", "replace")
+    if len(raw) > 8000:
+        text += "\n... (response truncated at 8000 bytes)"
+    return "HTTP %s\n%s" % (status, text)
+
+
+def _mcp_text(result):
+    """Flatten an MCP result's content blocks to text."""
+    if not isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False)[:8000]
+    content = result.get("content")
+    if isinstance(content, list):
+        parts = []
+        for block in content[:50]:
+            if isinstance(block, dict):
+                if block.get("type") == "text" or "text" in block:
+                    parts.append(str(block.get("text") or ""))
+                else:
+                    parts.append("[%s content]" % str(block.get("type") or "non-text")[:30])
+            elif block is not None:
+                parts.append(str(block))
+        text = "\n".join(x for x in parts if x).strip()
+        if text:
+            return text[:8000]
+    if result.get("structuredContent") is not None:
+        return json.dumps(result["structuredContent"], ensure_ascii=False)[:8000]
+    return json.dumps(content if content is not None else result,
+                      ensure_ascii=False)[:8000]
 
 
 def call_mcp(name, args):
+    name = str(name or "")
+    if not name.startswith("mcp_") or "__" not in name[4:]:
+        return "error: malformed MCP tool name"
     mcpid, toolname = name[4:].split("__", 1)
-    sidpart = mcpid
+    if not mcpid or not toolname:
+        return "error: malformed MCP tool name"
     server = next((x for x in feature_data().get("mcp_servers", [])
-                   if str(x.get("id", ""))[:8] == sidpart and x.get("enabled")), None)
+                   if isinstance(x, dict) and str(x.get("id", ""))[:8] == mcpid
+                   and x.get("enabled")), None)
     if not server:
         return "error: MCP server disabled or missing"
+    if not isinstance(args, dict):
+        args = {}
     try:
-        result = mcp_rpc(server, "tools/call", {"name": toolname, "arguments": args}, timeout=60)
+        result = mcp_rpc(server, "tools/call",
+                         {"name": toolname, "arguments": args}, timeout=60)
     except Exception as e:
-        return f"error: MCP tool {toolname} failed: {str(e)[:500]}"
-    if result.get("isError"):
-        return "error: " + json.dumps(result.get("content", result), ensure_ascii=False)[:2000]
-    return json.dumps(result.get("content", result), ensure_ascii=False)[:8000]
+        return "error: MCP tool %s failed: %s" % (toolname, str(e)[:500])
+    if isinstance(result, dict) and result.get("isError"):
+        return "error: " + _mcp_text(result)[:2000]
+    return _mcp_text(result)
 
 
 # --------------------------------------------------------------------------
+# Todos, skills, subagents, desktop
 # --------------------------------------------------------------------------
 _TODO_STATUSES = ("pending", "in_progress", "completed")
+_TODO_MAX = 50
+
 
 def _todos_to_plan(todos):
-    steps = [t["content"] for t in todos]
-    cur = 0
-    for i, t in enumerate(todos, 1):
-        if t["status"] == "in_progress":
-            cur = i
-            break
-    if cur == 0 and todos and all(t["status"] == "completed" for t in todos):
+    todos = [t for t in todos if isinstance(t, dict)] if isinstance(todos, list) else []
+    steps = [str(t.get("content") or "")[:120] for t in todos]
+    cur = next((i for i, t in enumerate(todos, 1)
+                if t.get("status") == "in_progress"), 0)
+    done = bool(todos) and all(t.get("status") == "completed" for t in todos)
+    if cur == 0 and done:
         cur = len(todos)
-    status = "done" if todos and all(t["status"] == "completed" for t in todos) else "in_progress"
-    return {"steps": steps, "current": cur, "status": status, "note": "", "updated": C.ms()}
+    return {"steps": steps, "current": cur,
+            "status": "done" if done else "in_progress",
+            "note": "", "updated": C.ms()}
+
 
 def _todos_from_plan(plan):
-    steps = plan.get("steps") or []
-    cur = int(plan.get("current") or 0)
+    if not isinstance(plan, dict):
+        return []
+    steps = plan.get("steps") if isinstance(plan.get("steps"), list) else []
+    try:
+        cur = int(float(plan.get("current") or 0))
+    except (TypeError, ValueError, OverflowError):
+        cur = 0
+    cur = max(0, min(cur, len(steps)))
     out = []
-    for i, s in enumerate(steps, 1):
-        if i < cur or plan.get("status") == "done":
+    for i, step in enumerate(steps[:_TODO_MAX], 1):
+        if plan.get("status") == "done" or (cur and i < cur):
             st = "completed"
         elif i == cur:
             st = "in_progress"
         else:
             st = "pending"
-        out.append({"content": str(s), "status": st, "priority": "medium"})
+        out.append({"content": str(step)[:200], "status": st, "priority": "medium"})
     return out
+
 
 @register_handler("todo_write")
 def handle_todo_write(args, d):
-    sess = _sess(d)
     todos = args.get("todos")
     if isinstance(todos, str):
         try:
@@ -2013,6 +2647,8 @@ def handle_todo_write(args, d):
             return "error: todos must be a JSON array of {content, status} objects."
     if not isinstance(todos, list) or not todos:
         return "error: todo_write needs a non-empty todos list - the FULL list, not a delta."
+    if len(todos) > _TODO_MAX:
+        return "error: todo_write takes at most %d todos." % _TODO_MAX
     norm = []
     for i, t in enumerate(todos, 1):
         if not isinstance(t, dict) or not str(t.get("content") or "").strip():
@@ -2023,25 +2659,24 @@ def handle_todo_write(args, d):
         pri = str(t.get("priority") or "medium").lower()
         if pri not in ("high", "medium", "low"):
             pri = "medium"
-        norm.append({"content": str(t["content"]).strip()[:200], "status": st, "priority": pri})
+        norm.append({"content": str(t["content"]).strip()[:200],
+                     "status": st, "priority": pri})
     if len([t for t in norm if t["status"] == "in_progress"]) > 1:
         return "error: exactly ONE todo may be in_progress at a time."
+    sess = _sess(d)
     if sess is not None:
         sess["todos"] = norm
         sess["plan"] = _todos_to_plan(norm)
-    try:
-        _emit(d, {"t": "plan", **_todos_to_plan(norm)})
-    except Exception:
-        pass
-    lines = []
-    for i, t in enumerate(norm, 1):
-        mark = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}[t["status"]]
-        lines.append("%s %d. %s (%s)" % (mark, i, t["content"], t["priority"]))
+    _emit(d, {"t": "plan", **_todos_to_plan(norm)})
+    mark = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+    lines = ["%s %d. %s (%s)" % (mark[t["status"]], i, t["content"], t["priority"])
+             for i, t in enumerate(norm, 1)]
     return "Todo list updated:\n" + "\n".join(lines)
+
 
 @register_handler("load_skill")
 def handle_load_skill(args, d):
-    name = str(args.get("skill") or "").strip().lower()
+    name = _str_arg(args, "skill", "", 120).strip().lower()
     if not name:
         return "error: load_skill needs skill - the skill name from the SKILLS list."
     skills = [x for x in feature_data().get("skills", []) if isinstance(x, dict)]
@@ -2053,65 +2688,225 @@ def handle_load_skill(args, d):
             if not instr:
                 return "error: skill %s has no instructions." % x.get("name")
             return "Skill: %s\n\n%s" % (x.get("name"), instr[:12000])
-    avail = ", ".join(str(x.get("name")) for x in skills if x.get("name")) or "(none)"
+    avail = ", ".join(str(x.get("name"))[:80] for x in skills[:50]
+                      if x.get("name")) or "(none)"
     return "error: no skill named %r. Available skills: %s" % (name, avail)
 
-_TASK_TOOLS = {"glob", "grep", "read_file", "list_dir", "web_search", "fetch_page", "search_files"}
+
+_TASK_TOOLS = {"glob", "grep", "read_file", "list_dir", "web_search",
+               "fetch_page", "search_files"}
+_TASK_MAX_CALLS = 8
+
 
 @register_handler("task")
 def handle_task(args, d):
-    desc = str(args.get("description") or "").strip()
-    prompt = str(args.get("prompt") or "").strip()
-    stype = str(args.get("subagent_type") or "General").strip().capitalize()
+    desc = _str_arg(args, "description", "", 200).strip()
+    prompt = _str_arg(args, "prompt", "", 20000).strip()
+    stype = _str_arg(args, "subagent_type", "", 32).strip().capitalize()
     if stype not in ("Explore", "Plan", "General"):
         stype = "General"
     if not prompt:
         return "error: task needs prompt - the full task for the subagent."
     be = getattr(P._TL, "task_be", None)
     bcfg = getattr(P._TL, "task_bcfg", None)
-    if be and bcfg and bcfg.get("model"):
+    if be and isinstance(bcfg, dict) and bcfg.get("model"):
         be, bcfg = str(be), dict(bcfg)
     else:
-        cfg = _ctx(d).get("cfg") or P.cfg()
+        cfg = _ctx(d).get("cfg")
+        if not isinstance(cfg, dict) or not cfg:
+            cfg = P.cfg()
         be = str(cfg.get("backend") or "openai")
-        bcfg = dict(cfg.get(be) or {})
+        bcfg = dict(cfg.get(be) or {}) if isinstance(cfg.get(be), dict) else {}
     if not bcfg.get("model"):
         return "error: no model configured for the subagent."
-    system = ("You are a %s subagent. You have ONLY read-only tools: glob, grep, read_file, list_dir, web_search, fetch_page. Never write, edit, or run code. Work efficiently: batch independent searches in one turn, read only the files you need, stop when you have the answer. Return a CONCISE summary (under 3000 chars) with file:line references for every claim. Do NOT paste full file contents." % stype)
+    system = ("You are a %s subagent. You have ONLY read-only tools: glob, grep, "
+              "read_file, list_dir, web_search, fetch_page. Never write, edit, or "
+              "run code. Work efficiently: batch independent searches in one turn, "
+              "read only the files you need, stop when you have the answer. Return "
+              "a CONCISE summary (under 3000 chars) with file:line references for "
+              "every claim. Do NOT paste full file contents." % stype)
     msgs = [{"role": "user", "content": prompt}]
-    for _ in range(6):
-        try:
-            txt_out, calls = P.call(be, bcfg, system, msgs, lambda o: None, use_tools=True)
-        except Exception as e:
-            return "error: subagent model call failed: %s" % e
-        msgs.append({"role": "assistant", "content": txt_out or "", "calls": calls or []})
-        if not calls:
-            break
-        for k in calls or []:
-            nm = k.get("name")
-            if nm not in _TASK_TOOLS:
-                msgs.append({"role": "tool", "id": k.get("id"), "name": nm, "content": "error: subagents may only use read-only tools. %s is not allowed." % nm, "denied": True})
-                continue
+    stop_event = _ctx(d).get("stop_event")
+    # The provider layer only offers tools on this thread's allowlist, so the
+    # subagent cannot even see a write tool. Restore whatever was there.
+    prev_allow = getattr(P._TL, "tool_allowlist", None)
+    P._TL.tool_allowlist = set(_TASK_TOOLS)
+    try:
+        for _ in range(6):
+            if stop_event is not None and stop_event.is_set():
+                raise ToolStopped("stopped by user")
             try:
-                out = run_tool(nm, k.get("args") or {}, d)
+                txt_out, calls = P.call(be, bcfg, system, msgs,
+                                        lambda o: None, use_tools=True)
+            except ToolStopped:
+                raise
             except Exception as e:
-                out = "error: %s failed: %s" % (nm, e)
-            msgs.append({"role": "tool", "id": k.get("id"), "name": nm, "content": str(out)[:3000], "denied": False})
-    else:
-        msgs.append({"role": "user", "internal": True, "content": "Subagent step limit reached. Write your final summary now from what you have."})
-        try:
-            txt_out, _ = P.call(be, bcfg, system, msgs, lambda o: None, use_tools=False)
-            msgs.append({"role": "assistant", "content": txt_out or ""})
-        except Exception:
-            pass
+                return "error: subagent model call failed: %s" % str(e)[:500]
+            calls = [c for c in calls if isinstance(c, dict)][:_TASK_MAX_CALLS] \
+                if isinstance(calls, list) else []
+            msgs.append({"role": "assistant", "content": str(txt_out or ""),
+                         "calls": calls})
+            if not calls:
+                break
+            for k in calls:
+                if stop_event is not None and stop_event.is_set():
+                    raise ToolStopped("stopped by user")
+                nm = str(k.get("name") or "")
+                if nm not in _TASK_TOOLS:
+                    msgs.append({"role": "tool", "id": k.get("id"), "name": nm,
+                                 "content": "error: subagents may only use read-only "
+                                            "tools. %s is not allowed." % nm,
+                                 "denied": True})
+                    continue
+                try:
+                    out = run_tool(nm, k.get("args") if isinstance(k.get("args"), dict)
+                                   else {}, d)
+                except ToolStopped:
+                    raise
+                except Exception as e:
+                    out = "error: %s failed: %s" % (nm, e)
+                msgs.append({"role": "tool", "id": k.get("id"), "name": nm,
+                             "content": str(out)[:3000], "denied": False})
+        else:
+            msgs.append({"role": "user", "internal": True,
+                         "content": "Subagent step limit reached. Write your final "
+                                    "summary now from what you have."})
+            try:
+                txt_out, _ = P.call(be, bcfg, system, msgs,
+                                    lambda o: None, use_tools=False)
+                msgs.append({"role": "assistant", "content": str(txt_out or "")})
+            except Exception:
+                pass
+    finally:
+        if prev_allow is None:
+            try:
+                del P._TL.tool_allowlist
+            except AttributeError:
+                pass
+        else:
+            P._TL.tool_allowlist = prev_allow
     final = ""
     for m in reversed(msgs):
-        if m.get("role") == "assistant" and (m.get("content") or "").strip():
-            final = str(m.get("content") or "").strip()
+        if m.get("role") == "assistant" and str(m.get("content") or "").strip():
+            final = str(m["content"]).strip()
             break
     if not final:
         return "error: subagent returned no summary."
     return "Subagent result (%s - %s):\n%s" % (stype, desc or "task", final[:4000])
+
+
+# --- Desktop handlers ---
+
+@register_handler("desktop_state")
+def _desktop_state(args, d):
+    return DT.get_state()
+
+
+@register_handler("desktop_focus")
+def _desktop_focus(args, d):
+    target = _str_arg(args, "target", "", 300).strip()
+    if not target:
+        return "error: 'target' is required (e.g. 'helium', 'address:0x…', 'workspace:3')"
+    return DT.focus(target)
+
+
+@register_handler("desktop_open")
+def _desktop_open(args, d):
+    app = _str_arg(args, "app", "", 300).strip()
+    if not app:
+        return "error: 'app' is required"
+    return DT.open_app(app)
+
+
+@register_handler("desktop_place_chat")
+def _desktop_place_chat(args, d):
+    return DT.place_active_chat(_int_arg(args, "width", 620, 360, 3840),
+                                _int_arg(args, "height", 780, 280, 2160),
+                                _int_arg(args, "margin", 24, 0, 300))
+
+
+@register_handler("desktop_screenshot")
+def _desktop_screenshot(args, d):
+    sid = _sid(d)
+    if not sid:
+        return "error: no chat open to save the screenshot into"
+    monitor = _str_arg(args, "monitor", "", 80).strip() or None
+    try:
+        png = DT.screenshot(monitor=monitor,
+                            max_width=_int_arg(args, "max_width", 1280, 256, 3840))
+    except Exception as e:
+        return "error: screenshot failed: %s" % str(e)[:500]
+    if not isinstance(png, (bytes, bytearray)) or not png:
+        return "error: screenshot failed: no image returned"
+    png = bytes(png)
+    ws = C.ensure_workspace(sid)
+    fname = "desktop_%d_%s.png" % (int(time.time()), uuid.uuid4().hex[:6])
+    with open(os.path.join(ws, fname), "wb") as f:
+        f.write(png)
+    aid = ""
+    try:
+        meta = W.store_attachment(sid, fname, png, "image/png")
+        if isinstance(meta, dict):
+            aid = str(meta.get("id") or "")
+    except Exception:
+        aid = ""
+    return "screenshot saved (%d bytes, %s). image_id=%s" % (len(png), fname, aid)
+
+
+def _coord(args, key):
+    v = args.get(key)
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return max(-10000, min(int(float(v)), 20000))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+@register_handler("desktop_click")
+def _desktop_click(args, d):
+    x, y = _coord(args, "x"), _coord(args, "y")
+    if x is None or y is None:
+        return "error: desktop_click needs numeric x and y (from a screenshot)"
+    button = _str_arg(args, "button", "", 16).strip().lower() or "left"
+    if button not in ("left", "right", "middle"):
+        return "error: button must be left, right or middle"
+    return DT.click(x, y, button)
+
+
+@register_handler("desktop_type")
+def _desktop_type(args, d):
+    text = args.get("text")
+    if not isinstance(text, str) or not text:
+        return "error: 'text' is required"
+    if len(text) > 20000:
+        return "error: text is longer than 20000 chars; type it in chunks"
+    return DT.type_text(text)
+
+
+@register_handler("desktop_key")
+def _desktop_key(args, d):
+    keys = _str_arg(args, "keys", "", 200).strip()
+    if not keys:
+        return "error: 'keys' is required"
+    return DT.key(keys)
+
+
+@register_handler("desktop_move_cursor")
+def _desktop_move_cursor(args, d):
+    x, y = _coord(args, "x"), _coord(args, "y")
+    if x is None or y is None:
+        return "error: desktop_move_cursor needs numeric x and y"
+    return DT.move_cursor(x, y)
+
+
+@register_handler("desktop_scroll")
+def _desktop_scroll(args, d):
+    direction = _str_arg(args, "direction", "", 16).strip().lower() or "down"
+    if direction not in ("up", "down"):
+        return "error: direction must be up or down"
+    return DT.scroll(direction, _int_arg(args, "amount", 3, 1, 50))
+
 
 @register_handler("ask_user")
 def _ask_user(args, d):
@@ -2120,16 +2915,23 @@ def _ask_user(args, d):
 
 def run_tool(name, args, d):
     """Run any tool by name, including connector_/mcp_ tools."""
+    name = str(name or "")
+    if not isinstance(args, dict):
+        args = {}
+    if not name:
+        return "error: no tool name given"
     if name.startswith("connector_"):
         return call_connector(name[len("connector_"):], args.get("payload", "{}"))
     if name.startswith("mcp_"):
         return call_mcp(name, args)
     if name == "bash" and not str(args.get("description") or "").strip():
         cmd = str(args.get("command") or "").strip()
-        args = {**args, "description": ("Run: " + cmd)[:60] if cmd else "Run shell command"}
+        args = {**args, "description": ("Run: " + cmd)[:60] if cmd
+                else "Run shell command"}
     if name == "task" and not str(args.get("description") or "").strip():
-        p = str(args.get("prompt") or "").strip()
-        args = {**args, "description": ("Explore: " + p)[:60] if p else "Subagent task"}
+        prompt = str(args.get("prompt") or "").strip()
+        args = {**args, "description": ("Explore: " + prompt)[:60] if prompt
+                else "Subagent task"}
     return execute_tool(name, args, d)
 
 

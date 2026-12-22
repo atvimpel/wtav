@@ -390,7 +390,13 @@ export class EffortSlider implements Overlay {
     // the track is a row of nodes: the current level is the filled one, the rest hollow
     for (let c = 0; c < SCALE_W; c++) {
       if (c === needle) s += cyan(RAIL.nodeNow);
-      else if (STOPS.includes(c)) s += dim(RAIL.nodeOpen);
+      else if (STOPS.includes(c)) {
+        const i = STOPS.indexOf(c);
+        // the locked hypercode stop is hidden, so it gets no node: a node without a label
+        // would look like a stop the user can reach
+        if (this.isHot(i) && !this.unlocked && i !== this.level) s += dim("─");
+        else s += dim(RAIL.nodeOpen);
+      }
       else if (c >= first && c <= last) s += dim("─");
       else s += " ";
     }

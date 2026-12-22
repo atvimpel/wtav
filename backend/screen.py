@@ -35,12 +35,20 @@ def _candidates(path):
                  {"SHOT_PATH": path})]
     if sys.platform == "darwin":
         return [("screencapture", ["screencapture", "-x", "-t", "png", path], {})]
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or \
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    if wayland:
+        return [
+            ("grim", ["grim", path], {}),
+            ("spectacle", ["spectacle", "-b", "-n", "-o", path], {}),
+            ("gnome-screenshot", ["gnome-screenshot", "-f", path], {}),
+        ]
     return [
-        ("grim", ["grim", path], {}),
+        ("scrot", ["scrot", "-o", path], {}),
         ("gnome-screenshot", ["gnome-screenshot", "-f", path], {}),
         ("spectacle", ["spectacle", "-b", "-n", "-o", path], {}),
-        ("scrot", ["scrot", "-o", path], {}),
         ("import", ["import", "-window", "root", path], {}),
+        ("grim", ["grim", path], {}),
     ]
 
 
@@ -55,17 +63,29 @@ def capture_png() -> bytes:
                 continue
             tried.append(name)
             try:
+                os.unlink(path)     # a stale/empty file must not look like a capture
+            except OSError:
+                pass
+            try:
                 r = subprocess.run(argv, capture_output=True, timeout=TIMEOUT,
+                                   stdin=subprocess.DEVNULL,
                                    env={**os.environ, **extra})
             except (OSError, subprocess.TimeoutExpired):
                 continue
             try:
-                with open(path, "rb") as f:
-                    data = f.read()
+                if os.path.getsize(path) > 64 * 1024 * 1024:
+                    data = b""
+                else:
+                    with open(path, "rb") as f:
+                        data = f.read()
             except OSError:
                 data = b""
-            if r.returncode == 0 and data.startswith(PNG_MAGIC):
-                return data
+            if r.returncode == 0 and data.startswith(PNG_MAGIC) and len(data) > 24:
+                # IHDR width/height must be non-zero
+                import struct
+                w, h = struct.unpack(">II", data[16:24])
+                if w and h:
+                    return data
             try:
                 os.unlink(path)
             except OSError:

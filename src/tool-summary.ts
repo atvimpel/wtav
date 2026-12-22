@@ -76,13 +76,15 @@ export function toolResultSummary(name: string, args: Record<string, unknown>, o
   
   // read_file
   if (n === "read_file") {
-    const lines = out.split("\n").length;
+    // a final newline does not add a line of its own
+    const lines = out.replace(/\n$/, "").split("\n").length;
     return `${lines} line${lines === 1 ? "" : "s"}`;
   }
   
   // grep
   if (n === "grep" || n === "search_files") {
-    const matches = (out.match(/\n/g) || []).length;
+    // the matches are the lines that carry one: counting the line breaks misses the last one
+    const matches = out.split("\n").filter((l) => l.trim()).length;
     if (matches === 0) return "no matches";
     // try to count unique files
     const files = new Set<string>();
@@ -104,11 +106,16 @@ export function toolResultSummary(name: string, args: Record<string, unknown>, o
   // bash
   if (n === "bash" || n === "run_shell") {
     const exit = /Exit code: (\d+)/.exec(out);
-    const code = exit ? Number(exit[1]) : 0;
+    // no exit code in the output means the command did not report a clean run
+    if (!exit) {
+      const lines = out.split("\n").filter(l => l.trim() && !/^(Duration|Stdout|Stderr):/.test(l)).slice(0, 2);
+      return lines.length ? `✗ ${lines[0].slice(0, 40)}` : "✗ failed";
+    }
+    const code = Number(exit[1]);
     if (code !== 0) {
-      // extract first 2 error lines
+      // the first error line says what went wrong
       const lines = out.split("\n").filter(l => l.trim() && !/^(Exit code|Duration|Stdout|Stderr):/.test(l)).slice(0, 2);
-      return lines.length ? `✗ exit ${code}` : `✗ exit ${code}`;
+      return lines.length ? `✗ exit ${code} · ${lines[0].slice(0, 32)}` : `✗ exit ${code}`;
     }
     // try to find test result
     const test = /(\d+) passed/.exec(out);

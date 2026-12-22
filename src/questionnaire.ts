@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Overlay } from "./composer.ts";
-import { titleLine, hintLine, cyan, bold, dim, MARK_ON, MARK_OFF } from "./style.ts";
+import { titleLine, hintLine, cyan, bold, dim, markOn, markOff } from "./style.ts";
 
 export interface AskQuestion { question: string; options: string[] }
 
@@ -126,10 +126,10 @@ export class Questionnaire implements Overlay {
         const sel = i === this.focus;
         const text = `${i + 1}. ${q.question}`;
         const label = sel ? bold(text) : text;
-        out.push(row((sel ? MARK_ON : MARK_OFF) + label + "  " + dim("— " + this.answerText(i))));
+        out.push(row((sel ? markOn() : markOff()) + label + "  " + dim("— " + this.answerText(i))));
       });
       const sel = this.focus === this.qs.length;
-      out.push(row((sel ? MARK_ON : MARK_OFF) + (sel ? bold("Submit answers") : "Submit answers")));
+      out.push(row((sel ? markOn() : markOff()) + (sel ? bold("Submit answers") : "Submit answers")));
       out.push(hintLine(["↑↓ move", "enter open/submit", "esc close"], width));
     } else {
       const q = this.qs[this.page];
@@ -146,7 +146,7 @@ export class Questionnaire implements Overlay {
         const label = isOther && !this.other[this.page] ? dim(it.label) : it.label;
         const mark = it.chosen ? cyan(" ✓") : "";
         const text = `${it.key}  ${label}${cursor}${mark}`;
-        out.push(row((focused ? MARK_ON : MARK_OFF) + (focused ? bold(text) : text)));
+        out.push(row((focused ? markOn() : markOff()) + (focused ? bold(text) : text)));
       }
       const hint = this.focus === q.options.length
         ? hintLine(["type your answer", "enter keep", "esc close"], width)

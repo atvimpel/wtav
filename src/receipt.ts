@@ -152,7 +152,9 @@ export function ocReceiptLine(rec: Receipt, width: number): string {
   if (tok) bits.push(tok);
   let line = dim(" ".repeat(CFG.receiptIndent == null ? 0 : CFG.receiptIndent) + "\u2514 " + bits.join(" \u00b7 "));
   if (rec.failed) line += dim(" \u00b7 ") + red(rec.failed + " failed");
-  return line.slice(0, Math.max(0, width));
+  // clipped by cells, not by characters: slicing the styled string would cut the
+  // closing colour code off and leave the rest of the terminal in that colour
+  return truncateToWidth(line, Math.max(0, width));
 }
 
 export function ocFinishRun(run: RunRecord, verb: string): { ms: number; bits: string; isError: boolean } {
@@ -270,7 +272,7 @@ export class ToastManager {
   line(width: number): string {
     this.advance();
     if (!this.current) return "";
-    return dim("  ✦ " + this.current.text).slice(0, Math.max(0, width - 1));
+    return truncateToWidth(dim("  ✦ " + this.current.text), Math.max(0, width - 1));
   }
   maybeToast(text: string): boolean {
     const t = String(text || "").replace(/\x1b\[[0-9;]*m/g, "").trim();

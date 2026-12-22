@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, type Dirent } from "node:fs";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Suggestion } from "./composer.ts";
@@ -53,6 +53,10 @@ export function slashSuggest(token: string, start: number): Suggestion[] {
 
 const SKIP = new Set([".git", "node_modules", ".DS_Store"]);
 const MAX_FILES = 200;
+// the directory listing is cached: the composer asks for suggestions on every frame,
+// and a readdir on the UI thread for every keystroke made typing stutter
+const dirCache = new Map<string, { at: number; entries: Dirent[] }>();
+const DIR_CACHE_MS = 2000;
 
 export function fileSuggest(token: string): Suggestion[] {
   const rest = token.slice(1);
@@ -60,11 +64,18 @@ export function fileSuggest(token: string): Suggestion[] {
   const dirPart = slash >= 0 ? rest.slice(0, slash + 1) : "";
   const base = (slash >= 0 ? rest.slice(slash + 1) : rest).toLowerCase();
 
-  let entries;
-  try {
-    entries = readdirSync(resolve(process.cwd(), dirPart), { withFileTypes: true });
-  } catch {
-    return [];
+  let entries: Dirent[];
+  const cached = dirCache.get(dirPart);
+  if (cached && Date.now() - cached.at < DIR_CACHE_MS) {
+    entries = cached.entries;
+  } else {
+    try {
+      entries = readdirSync(resolve(process.cwd(), dirPart), { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    if (dirCache.size > 50) dirCache.clear();
+    dirCache.set(dirPart, { at: Date.now(), entries });
   }
 
   const out: Suggestion[] = [];

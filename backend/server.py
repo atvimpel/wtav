@@ -57,6 +57,11 @@ TEMP_SESS = {}
 
 DEPTHS = {"quick": (3, 3), "standard": (6, 5), "deep": (10, 8)}
 
+# a session id is a plain name: it is used in paths, locks and file names
+SID_OK = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# an upload bigger than this is refused before it is decoded
+ATTACH_MAX_CHARS = 48 * 1024 * 1024
+
 # --- Tool-loop performance tuning (2026-11-30, see CHANGES.md) ---
 TOOL_RESULT_MAX_CHARS = 3500
 TOOL_RESULT_MAX_RUN_PYTHON = 8000
@@ -66,7 +71,7 @@ PARALLEL_SAFE_TOOLS = {
     "read_file", "list_dir", "search_files", "grep", "glob", "load_skill",
     "bash_output", "web_search", "fetch_page",
     "knowledge_search", "current_time", "search_memory", "memory_list",
-    "memory_read", "list_library", "read_library", "ui_get", "nb_list",
+    "memory_read", "list_library", "read_library", "nb_list",
 }
 PARALLEL_MAX_BY_TIER = {"small": 3, "medium": 4, "large": 6}
 TOOL_RESULT_MAX_BY_TIER = {"small": 1500, "medium": 2500, "large": 3500}
@@ -243,8 +248,6 @@ def session_context(mode=None):
         caps.append("knowledge_search over the user's local knowledge base")
     if "list_library" in names:
         caps.append("Library: list_library and read_library to read the user's saved files; save_to_library to save a new file")
-    if "ui_set_color" in names:
-        caps.append("UI editing: ui_get, ui_set_color (theme tokens) and ui_set_css / ui_append_css (custom CSS). Changes apply live in the user's browser")
     if "remember" in names:
         caps.append("remember / forget for durable facts about the user")
     lines = [
@@ -363,6 +366,8 @@ def style_hints(c):
         out.append("Be thorough: explain your reasoning and the steps you took.")
     elif verb == "low":
         out.append("Be brief: answer in as few words as the question allows.")
+    else:
+        out.append("Answer at a normal length: enough to be complete, no padding.")
     style = c.get("output_style") or "default"
     if style == "explanatory":
         out.append("Explain the why behind each change as you make it.")
@@ -1296,15 +1301,24 @@ def agent(sid, text, files, emit, retry=False, proj=None, folder=None, mode=None
         while s["msgs"] and s["msgs"][-1]["role"] != "user":
             s["msgs"].pop()
     else:
-        blocks, atts = att_blocks(sid, files)
+        try:
+            blocks, atts = att_blocks(sid, files)
+            W.claim_attachments(sid, files)
+        except Exception as e:
+            # one broken attachment must not take the whole turn down: the message still goes out
+            blocks, atts = "", []
+            emit({"t": "phase", "text": "an attachment could not be read: %s" % e})
         full = text + blocks
-        W.claim_attachments(sid, files)
         s["msgs"].append({"ts": C.ms(), "role": "user", "content": full, "text": text,
-                          "files": [f.get("name", "file") for f in files], "attachments": atts})
+                          "files": [f.get("name", "file") for f in files if isinstance(f, dict)],
+                          "attachments": atts})
     if not s.get("title"):
         s["title"] = (text or "New chat").strip()[:48] or "New chat"
     if not temporary:
         save_turn(sid, s, base)
+    # a chat with a plan says so, so the client can draw the plan bar straight away
+    if isinstance(s.get("plan"), dict) and s["plan"].get("steps"):
+        emit({"t": "plan", "plan": s["plan"]})
     if not retry:
         emit({"t": "echo", "msg": s["msgs"][-1]})
     status.start()
@@ -1369,7 +1383,7 @@ def agent(sid, text, files, emit, retry=False, proj=None, folder=None, mode=None
             c = _cfg_cache["cfg"]
             _sys_key = (mode, str((s.get("plan") or {}).get("updated") or ""),
                         time.strftime("%Y-%m-%d %H:%M"),
-                        str(c.get("system") or "")[:80], str((s.get("settings") or {}).get("model") or ""), str((s.get("settings") or {}).get("model_tier") or ""), str((s.get("settings") or {}).get("ctx") or ""), AG.soul_stamp((s or {}).get("id", ""))),
+                        str(c.get("system") or "")[:80], str((s.get("settings") or {}).get("model") or ""), str((s.get("settings") or {}).get("model_tier") or ""), str((s.get("settings") or {}).get("ctx") or ""), AG.soul_stamp((s or {}).get("id", "")), str(c.get("verbosity") or ""), str(c.get("output_style") or ""), str(c.get("personality") or "")),
             _pre_ctx = _tier_ctx_for_chat(c, s)
             _tier = T.tier_for_ctx(_pre_ctx, explicit=((s.get("settings") or {}).get("model_tier") or c.get("model_tier")))
             P._TL.model_tier = _tier
@@ -1902,24 +1916,29 @@ def agent(sid, text, files, emit, retry=False, proj=None, folder=None, mode=None
             else:
                 reply = "The model finished without a reply. Send your message again, or try another model in Settings."
             s["msgs"].append({"ts": C.ms(), "role": "assistant", "content": reply, "calls": [], "error": True})
-        s["msgs"][:] = repair_history(s["msgs"])
-        if mode == "research":
-            srcs = s.get("sources") or []
-            for x in s["msgs"]:
-                if x.get("role") == "assistant" and x.get("content") and not x.get("calls"):
-                    x["content"] = link_citations(x["content"], srcs)
-            if srcs:
-                sf({"t": "sources", "sources": srcs})
-            if s["msgs"] and s["msgs"][-1].get("role") == "assistant":
-                sf({"t": "final", "content": s["msgs"][-1].get("content", "")})
-        if not s.get("temporary") and not retry:
-            named = name_chat(s)
-            if named:
-                sf({"t": "title", "title": named})
-        if s.get("temporary"):
-            TEMP_SESS[sid] = s
-        else:
-            save_turn(sid, s, base)
+        try:
+            s["msgs"][:] = repair_history(s["msgs"])
+            if mode == "research":
+                srcs = s.get("sources") or []
+                for x in s["msgs"]:
+                    if x.get("role") == "assistant" and x.get("content") and not x.get("calls"):
+                        x["content"] = link_citations(x["content"], srcs)
+                if srcs:
+                    sf({"t": "sources", "sources": srcs})
+                if s["msgs"] and s["msgs"][-1].get("role") == "assistant":
+                    sf({"t": "final", "content": s["msgs"][-1].get("content", "")})
+            if not s.get("temporary") and not retry:
+                named = name_chat(s)
+                if named:
+                    sf({"t": "title", "title": named})
+        except Exception:
+            # polishing the turn must never cost the turn itself: the save below always runs
+            pass
+        finally:
+            if s.get("temporary"):
+                TEMP_SESS[sid] = s
+            else:
+                save_turn(sid, s, base)
 
 
 def drive(sid, payload, token, emit):
@@ -2241,18 +2260,6 @@ class H(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             return self.wfile.write(d)
-        if path in ("/ui/theme.css", "/ui/custom.css"):
-            body = (C.ui_theme_css() if path.endswith("theme.css") else C.ui_custom_css()).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/css; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            return self.wfile.write(body)
-        if path == "/api/ui/version":
-            return self.js(C.ui_version())
-        if path == "/api/ui/theme":
-            return self.js(C.ui_theme())
         if path in STATIC_FILES:
             fp = os.path.join(PROJECT_ROOT, path.lstrip("/"))
             if not os.path.isfile(fp):
@@ -2353,7 +2360,11 @@ class H(BaseHTTPRequestHandler):
                         r["running"] = is_running(r.get("id", ""))
             return self.js(rows)
         if path.startswith("/api/search_web"):
-            return self.js(SRCH.web_search(qs.get("q", [""])[0], int(qs.get("n", ["6"])[0])))
+            try:
+                n = int(qs.get("n", ["6"])[0])
+            except (TypeError, ValueError):
+                n = 6
+            return self.js(SRCH.web_search(qs.get("q", [""])[0], n))
         if path.startswith("/api/search"):
             q = qs.get("q", [""])[0].strip().lower()
             if len(q) < 2:
@@ -2405,11 +2416,14 @@ class H(BaseHTTPRequestHandler):
             x["running"] = is_running(sid)
             return self.js(x)
         if path == "/api/workspace/file":
-            sid = qs.get("sid", [""])[0]
+            sid = os.path.basename(qs.get("sid", [""])[0])
             rel = qs.get("path", [""])[0]
             ws = C.workspace_dir(sid)
             full = os.path.normpath(os.path.join(ws, rel))
-            if not (full == ws or full.startswith(ws + os.sep)):
+            # the real path is what matters: a symlink inside the workspace can point out of it
+            ws_real = os.path.realpath(ws)
+            full_real = os.path.realpath(full)
+            if not (full_real == ws_real or full_real.startswith(ws_real + os.sep)):
                 return self.js({"error": "path outside the workspace"}, 400)
             if not os.path.isfile(full):
                 return self.js({"error": "no such file"}, 404)
@@ -2465,9 +2479,14 @@ class H(BaseHTTPRequestHandler):
             model = qs.get("model", [P.cfg()[P.cfg()["backend"]]["model"]])[0]
             return self.js(P.model_capabilities(model, P.cfg()["backend"]))
         if path == "/api/knowledge":
-            db = sqlite3.connect(C.KB_DB)
-            rows = db.execute("SELECT collection,source,COUNT(*) chunks FROM chunks GROUP BY collection,source ORDER BY source").fetchall()
-            db.close()
+            if not os.path.exists(C.KB_DB):
+                return self.js([])
+            try:
+                db = sqlite3.connect(C.KB_DB)
+                rows = db.execute("SELECT collection,source,COUNT(*) chunks FROM chunks GROUP BY collection,source ORDER BY source").fetchall()
+                db.close()
+            except sqlite3.Error as e:
+                return self.js({"error": str(e)}, 500)
             return self.js([{"collection": x[0], "source": x[1], "chunks": x[2]} for x in rows])
         if path == "/api/prompts":
             return self.js(C.load(C.PROMPTS_P, []))
@@ -2555,6 +2574,8 @@ class H(BaseHTTPRequestHandler):
                 return
         elif path.startswith("/api/knowledge"):
             source = qs.get("source", [""])[0]
+            if not os.path.exists(C.KB_DB):
+                return self.js({})
             if source:
                 db = sqlite3.connect(C.KB_DB)
                 db.execute("DELETE FROM chunks WHERE source=?", (source,))
@@ -2591,12 +2612,15 @@ class H(BaseHTTPRequestHandler):
 
     def _post(self, path, b):
         if path == "/api/approve":
-            if b.get("id") in PEND:
-                PEND[b["id"]][1] = bool(b.get("ok"))
-                if len(PEND[b["id"]]) < 3:
-                    PEND[b["id"]].append(False)
-                PEND[b["id"]][2] = bool(b.get("always"))
-                PEND[b["id"]][0].set()
+            # the agent thread pops the entry when it is done: look it up once, so a
+            # request that arrives in between does not blow up on a missing key
+            pend = PEND.get(b.get("id"))
+            if pend:
+                pend[1] = bool(b.get("ok"))
+                if len(pend) < 3:
+                    pend.append(False)
+                pend[2] = bool(b.get("always"))
+                pend[0].set()
             return self.js({})
         if path == "/api/memory":
             area = str(b.get("area") or "").strip().lower()
@@ -2613,6 +2637,9 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/attach":
             try:
                 d = b.get("data") or ""
+                # a file over the limit is refused before it is decoded into memory
+                if len(d) > ATTACH_MAX_CHARS:
+                    return self.js({"error": "attachment too large"}, 413)
                 raw = base64.b64decode(d.split(",", 1)[1] if d.startswith("data:") else d)
                 sid = os.path.basename(str(b.get("sid") or ""))
                 meta = W.store_attachment(sid, b.get("name") or "file", raw, b.get("mime"))
@@ -2711,7 +2738,7 @@ class H(BaseHTTPRequestHandler):
             return self.js({"agent": prof})
         if path == "/api/features":
             skills, connectors = [], []
-            for x in (b.get("skills") or [])[:100]:
+            for x in (b.get("skills") if isinstance(b.get("skills"), list) else [])[:100]:
                 if not isinstance(x, dict):
                     continue
                 name = str(x.get("name", "")).strip()[:80]
@@ -2720,7 +2747,7 @@ class H(BaseHTTPRequestHandler):
                     skills.append({"id": str(x.get("id") or uuid.uuid4().hex[:8])[:20], "name": name,
                                    "instructions": instructions, "enabled": bool(x.get("enabled", True))})
             seen = set()
-            for x in (b.get("connectors") or [])[:30]:
+            for x in (b.get("connectors") if isinstance(b.get("connectors"), list) else [])[:30]:
                 if not isinstance(x, dict):
                     continue
                 name = str(x.get("name", "")).strip()[:60]
@@ -2737,7 +2764,7 @@ class H(BaseHTTPRequestHandler):
                                    "token": str(x.get("token", ""))[:2000], "enabled": bool(x.get("enabled", True))})
             plugins = b.get("plugins") if isinstance(b.get("plugins"), dict) else {}
             mcp = []
-            for x in (b.get("mcp_servers") or [])[:20]:
+            for x in (b.get("mcp_servers") if isinstance(b.get("mcp_servers"), list) else [])[:20]:
                 if not isinstance(x, dict):
                     continue
                 cmd = str(x.get("command") or "").strip()[:300]
@@ -2925,6 +2952,8 @@ class H(BaseHTTPRequestHandler):
                 return self.js({"error": str(e)}, 413)
         if path == "/api/import":
             x = b.get("session") or {}
+            if not isinstance(x, dict):
+                return self.js({"error": "unsupported conversation export"}, 400)
             msgs = x.get("msgs") if isinstance(x, dict) else None
             if not isinstance(msgs, list) and isinstance(x.get("mapping"), dict):
                 msgs = []
@@ -3036,8 +3065,13 @@ class H(BaseHTTPRequestHandler):
             return self.js({"id": branch_id})
         chat_token = None
         if path == "/api/chat":
-            with sess_lock(b["sid"]):
-                chat_token = live_begin(b["sid"])
+            # the session id comes back as a plain name: it is used in paths and locks
+            sid = os.path.basename(str(b.get("sid") or ""))
+            if not sid or not SID_OK.match(sid):
+                return self.js({"error": "bad session id"}, 400)
+            b["sid"] = sid
+            with sess_lock(sid):
+                chat_token = live_begin(sid)
                 if chat_token is None:
                     item, pos = enqueue(b["sid"], dict(b))
                     return self.js({"queued": True, "id": item["id"], "position": pos, "running": True}, 202)

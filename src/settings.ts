@@ -49,7 +49,9 @@ export function settingsRows(server: ServerCfg | null, patch: (p: Record<string,
     { key: "thinkingLevel", label: "Thinking level", group: "Model & reasoning", kind: "choice", options: levels,
       desc: "how hard the model thinks: applies to this chat now and to new chats",
       // unset on the server means the TUI's starting effort, which is medium (2)
-      read: () => (server ? levels[typeof server.thinking_level === "number" ? server.thinking_level : 2] : undefined),
+      // the server can hold a level the menu does not list (hypercode is 5): the row shows the
+      // nearest one it knows instead of "n/a", and the next keypress steps from there
+      read: () => (server ? levels[Math.max(0, Math.min(levels.length - 1, typeof server.thinking_level === "number" ? server.thinking_level : 2))] : undefined),
       write: (v) => patch({ thinking_level: levels.indexOf(String(v)) }) },
     tui("thinkingBlocks", "Thinking blocks", "hide them, show a collapsed summary, or always expand them", "Model & reasoning", ["hide", "collapse", "expand"]),
 
@@ -109,6 +111,8 @@ export class SettingsPanel implements Overlay {
   private filter = "";
   private index = 0;
   private server: ServerCfg | null = null;
+  // set once the server has answered, so the rows can tell "not answered yet" from "no value"
+  private gotServer = false;
   private rows: Row[];
 
   constructor(private onClose: () => void, private redraw: () => void, private sendServer: (p: Record<string, unknown>) => void) {
@@ -118,6 +122,8 @@ export class SettingsPanel implements Overlay {
   // called when /api/config answers; the rows read from it from then on
   setServer(cfg: ServerCfg): void {
     this.server = cfg;
+    // the server has answered: from here on a field it does not know reads "n/a"
+    this.gotServer = true;
     this.rows = settingsRows(cfg, (p) => this.patch(p));
     this.redraw();
   }
@@ -139,7 +145,7 @@ export class SettingsPanel implements Overlay {
   private value(r: Row): string {
     const v = r.read();
     // still waiting on the server shows …; a server that answered without this field shows n/a
-    if (v === undefined) return this.server ? "n/a" : "…";
+    if (v === undefined) return this.gotServer ? "n/a" : "…";
     return r.kind === "bool" ? (v ? "on" : "off") : String(v);
   }
 

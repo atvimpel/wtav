@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="screenshots/vimpel-banner.svg" alt="wtav" width="600">
+  <img src="screenshots/vimpel-banner.svg" alt="vimpel" width="600">
 </p>
 
 <p align="center">
@@ -16,11 +16,28 @@
 
 ```
 vimpel/
-├── src/           # TypeScript terminal UI (pi-tui based)
-├── backend/       # Python chat server
-├── install.sh     # installer for ~/.local
-├── package.json   # frontend dependencies & scripts
-└── tsconfig.json  # TypeScript config for src/
+├── src/
+│   ├── index.ts       # the tui: composer, chat bar/chips, toasts, key handling
+│   └── layout.ts      # the one set of rail glyphs (rail(), railRow(), ...)
+├── backend/           # python chat server, stdlib only
+│   ├── server.py      # http server and request handling
+│   ├── tools.py       # tool registry the model can call
+│   ├── providers.py   # model providers and model selection
+│   ├── config.py      # config and data folder resolution
+│   ├── workspace.py   # per-chat workspaces and file access
+│   ├── search.py      # web search and page fetch (local addresses blocked)
+│   ├── pdf.py         # pdf extraction
+│   ├── patcher.py     # applying patches
+│   ├── render.py      # rendering helpers
+│   ├── pyexec.py      # python execution for the model
+│   ├── desktop.py     # desktop control (click/type/key need approval)
+│   ├── screen.py      # screenshots, also the fallback for desktop.py
+│   ├── agents.py      # agents
+│   ├── status.py      # status
+│   └── timing.py      # timing
+├── install.sh         # installer for ~/.local
+├── package.json       # frontend dependencies & scripts
+└── tsconfig.json      # typescript config for src/
 ```
 
 ## quick start
@@ -29,7 +46,7 @@ vimpel/
 # install globally to ~/.local
 ./install.sh
 
-# run the TUI
+# run the tui
 vimpel
 
 # run server only (for debugging)
@@ -46,11 +63,12 @@ vimpel server logs
 | `./install.sh --uninstall` | remove the app, keep data |
 | `./install.sh --purge` | remove app and all data |
 | `./install.sh --prefix DIR` | install somewhere other than `~/.local/share/vimpel` |
-| `vimpel` | open the terminal UI (same as `wtav`) |
+| `vimpel` | open the terminal ui (same as `wtav`) |
 | `vimpel server start\|stop\|restart\|status\|logs` | manage the backend service |
-| `npm run dev:server` | run the Python backend for development |
-| `npm run dev:tui` | run the TUI for development |
-| `python backend/server.py [--port 8800] [--selftest]` | run the server directly (stdlib only) |
+| `npm run install:frontend` | install frontend dependencies |
+| `npm run dev:server` | run the python backend for development |
+| `npm run dev:tui` | run the tui for development |
+| `python backend/server.py [--port 8800] [--selftest]` | run the server directly |
 | `bunx tsc --noEmit` | typecheck the frontend |
 
 ## slash commands
@@ -65,31 +83,33 @@ type `/` in the composer to open the menu. here is every listed command:
 | `/history` | pick an old prompt, tweak it, send it again |
 | `/find <text>` | hunt for text in this chat |
 | `/again` | say the last thing again |
-| `/stop` | hit the brakes on this reply |
+| `/stop` | hit the brakes on this reply (press and hold esc, see below) |
 | `/queue` | see or clear what's waiting its turn |
 | `/aside` | quick side question, won't clutter this chat |
-| `/shell <command>` | run a shell command here, show me the output |
+| `/shell <command>` | run a shell command here, show the output |
 | `/image` | attach a picture: `/image <path>`, `/image drop <n>`, `/image clear` |
 | `/model` | pick who answers next |
 | `/agent` | start a chat with an agent: `/agent <name>`, `/agent add <name>`, `/agent default <name>` |
-| `/tuning` | how hard i think, and how fast i go (`off|low|medium|high|hypercode|0-4`) |
+| `/tuning` | how hard it thinks, and how fast it goes (`off\|low\|medium\|high\|hypercode\|0-4`) |
 | `/settings` | the on/off bits: what shows, and how |
 | `/depth` | tool detail for this chat: hide, show or expand |
-| `/thinking` | show or hide my brain noises |
+| `/thinking` | show or hide the reasoning |
 | `/progress` | the plan: next, finish, edit, clear |
 | `/approvals` | ask before each tool runs, or just let it rip |
 | `/output` | expand or squish tool output |
 | `/scroll` | switch between terminal scrolling and the app's own viewport |
 | `/copy` | grab the last code block |
-| `/copy-reply` | grab my last reply |
-| `/context` | what's stuffed in my context window |
+| `/copy-reply` | grab the last reply |
+| `/context` | what's stuffed in the context window |
 | `/stats` | tokens and prompts per day |
 | `/insights` | usage limits: 5-hour window, the week, this chat |
 | `/level` | how much insight to show: glance, steady, deep, full, off |
-| `/reset-insights` | wipe insights for 5h, week, session, or all |
-| `/help` | what i can do, the full list |
+| `/reset-insights` | wipe insights for `5h`, `week`, `session`, or `all` |
+| `/help` | the full list |
 | `/exit` | bye for now, vimpel out |
 | `/quit` | bye for now, vimpel out |
+
+`/reset-insights 5h` clears only the last five hours of entries and leaves older ones alone. that resets the five-hour meter and leaves the week meter as it was.
 
 ## development
 
@@ -100,9 +120,22 @@ npm run install:frontend
 # run backend server
 npm run dev:server
 
-# run TUI (in another terminal)
+# run tui (in another terminal)
 npm run dev:tui
 ```
+
+### tests
+
+a mock backend lets the tui run without the real server:
+
+```bash
+python3 mock-server.py            # serves on 8899
+python3 run-tests.py              # runs every scenario against a server of its own
+python3 run-tests.py pickers      # one scenario
+node --import tsx --test tests/fixes.test.ts   # unit tests
+```
+
+the mock server has the same endpoints and sse event shapes as the real one (`echo`, `start`, `delta`, `calls`, `tool`, `usage`, `title`, `final`, `plan`, `approve`, `turn_end`). `drive.py` runs the tui in a real pty and records what it wrote, and `render.mjs` replays that through a terminal emulator so the test can check what the screen showed.
 
 ## uninstall
 
@@ -113,51 +146,70 @@ npm run dev:tui
 
 ## how it works
 
-- **backend** (`backend/server.py`): Python HTTP server on `http://127.0.0.1:8800`
+- **backend** (`backend/server.py`): python http server on `http://127.0.0.1:8800`
   - handles chat, tools, file operations, model providers
   - runs as a systemd user service (optional, via install.sh)
 
-- **frontend** (`src/`): TypeScript terminal UI using [pi-tui](https://github.com/earendil-works/pi-tui)
-  - connects to backend via REST + SSE
+- **frontend** (`src/`): typescript terminal ui using [pi-tui](https://github.com/earendil-works/pi-tui)
+  - connects to the backend over rest + sse
   - renders chat, composer, permissions, plan, receipts, etc.
+
+### stopping a response: hold esc
+
+- first esc press shows a **"hold esc to stop"** hint
+- keep esc held (key repeat has to register at least 3 presses over about 450 ms) and the response stops
+- a single tap does nothing destructive
+- the hold time is tunable with `ESC_HOLD_MS`
+
+### toasts
+
+toasts sit at the very bottom, under the composer and its chips line, on the same rail as the receipt:
+
+```text
+ ┃ > ▊
+ ┣━ 20:39 · think mid · auto
+ └─ + model: NVIDIA Nemotron
+```
+
+the toast area takes zero rows when nothing is showing, so nothing shifts when one appears or goes away.
 
 ### resume and live sync
 
-- on start the TUI asks: pick up the last chat (or any recent one) or start fresh — closing the window by accident costs nothing
-- a reply keeps running on the server when the window goes away; attaching again replays the transcript plus the events of the run so far (tool calls, streaming text), then keeps following it live
-- every open chat holds one subscription to `/api/events/<sid>`; a message sent from another vimpel pointed at the same server (set `OC_URL` on the second computer, bind with `VIMPEL_HOST`) shows up here as it happens, and this TUI follows that reply too
+- on start the tui asks: pick up the last chat (or any recent one) or start fresh. closing the window by accident costs nothing
+- a reply keeps running on the server when the window goes away. attaching again replays the transcript plus the events of the run so far (tool calls, streaming text), then keeps following it live
+- every open chat holds one subscription to `/api/events/<sid>`. a message sent from another vimpel pointed at the same server (set `OC_URL` on the second computer, bind with `VIMPEL_HOST`) shows up here as it happens, and this tui follows that reply too
 
 ## requirements
 
-- Python 3.10+
-- Node.js 18+
+- python 3.10+
+- node.js 18+
 - npm
 
-## data folder (~/.pcchat)
+## data folder
 
-all persistent data lives in `$VIMPEL_DATA_DIR`, else `$PCCHAT_DATA`, else `~/.pcchat/` (the launcher sets the first one to `~/.local/state/vimpel/`; a pre-rename `~/.pcchat` folder is moved over there once, see `config.py`):
+all persistent data lives in `$VIMPEL_DATA_DIR`, else `$PCCHAT_DATA`, else `~/.pcchat/`. the launcher sets the first one to `~/.local/state/vimpel/`, and a pre-rename `~/.pcchat` folder gets moved over there once (see `config.py`):
 
 ```
-~/.pcchat/
-├── workspaces/           # one folder per chat session
+~/.pcchat/                 # or ~/.local/state/vimpel/ when launched via vimpel
+├── workspaces/            # one folder per chat session
 │   ├── <session_id>/
-│   │   ├── session.json      # transcript, notebook cells, chat metadata
-│   │   ├── attachments/      # uploads for this chat
-│   │   ├── library/          # files this chat saved to the library
-│   │   └── <other files>     # anything a python script wrote here
+│   │   ├── session.json   # transcript, notebook cells, chat metadata
+│   │   ├── attachments/   # uploads for this chat
+│   │   ├── library/       # files this chat saved to the library
+│   │   └── <other files>  # anything a script wrote here
 │   └── _shared/
-│       └── library/          # library files shared by every chat
-├── knowledge.sqlite3     # local knowledge base
-├── memory/               # durable memories (markdown files)
-├── config.json           # user settings
-├── projects.json         # project notes
-├── usage.json            # token/usage tracking
-└── prefs.json            # ui preferences
+│       └── library/       # library files shared by every chat
+├── knowledge.sqlite3      # local knowledge base
+├── memory/                # durable memories (markdown files)
+├── config.json            # user settings
+├── projects.json          # project notes
+├── usage.json             # token/usage tracking
+└── prefs.json             # ui preferences
 ```
 
-on a brand new computer, `~/.pcchat/` is created on first run with the workspace structure above. the server starts, the TUI connects, and your first chat gets its own workspace folder under `workspaces/<session_id>/`.
+on a brand new computer, `~/.pcchat/` gets created on first run with the workspace structure above. the server starts, the tui connects, and your first chat gets its own folder under `workspaces/<session_id>/`.
 
-## config.json (~/.pcchat/config.json)
+## config.json
 
 runtime settings. most can be changed from the settings panel; edit the file directly for model definitions.
 
@@ -178,11 +230,11 @@ runtime settings. most can be changed from the settings panel; edit the file dir
 | `use_memory` | bool | enable memory tool. |
 | `openai` | object | default openai-compatible settings: `{ "model": "..." }`. |
 | `models` | array | **model definitions** (see below). |
-| `alias` | string|null | optional display alias for the active model. |
+| `alias` | string\|null | optional display alias for the active model. |
 
 ### model definitions (`models` array)
 
-each entry defines a model you can pick in the UI. max 50 entries.
+each entry defines a model you can pick in the ui. max 50 entries.
 
 ```json
 {
@@ -199,11 +251,11 @@ each entry defines a model you can pick in the UI. max 50 entries.
 
 **rules:**
 - `backend` must be one of `openai`, `anthropic`, `gemini`
-- `alias` and `model` are required; `url`, `key_env`, `ctx` are optional
-- `key_env` must be a valid environment variable name (letters, digits, underscore, not starting with a digit). the value is read from the process environment at runtime — **never put secrets in config.json**
+- `alias` and `model` are required, `url`, `key_env`, `ctx` are optional
+- `key_env` must be a valid environment variable name (letters, digits, underscore, not starting with a digit). the value gets read from the process environment at runtime. **never put secrets in config.json**
 - `url` must start with `http://` or `https://` if provided
 - `ctx` is clamped to 0–100,000,000
-- duplicate `id`s are deduped; missing `id` gets a random 6-char hex
+- duplicate `id`s get deduped, and a missing `id` gets a random 6-char hex
 
 ### example
 
@@ -241,15 +293,16 @@ OPENAI_MODEL=gpt-4o
 OPENAI_API_KEY=sk-...
 ```
 
-the `models` array in config.json takes priority when present.
+the `models` array in config.json wins when it's there.
 
 ## config (env)
 
-- `VIMPEL_PORT` — override server port (default 8800; also reads `PCCHAT_PORT`, then `PORT`)
-- `VIMPEL_HOST` — bind address (default 127.0.0.1; set `0.0.0.0` to reach the server from other machines)
-- `VIMPEL_DATA_DIR` — data folder (default `~/.pcchat`; old `PCCHAT_*` names still work)
-- `OC_URL` — override backend URL (default http://127.0.0.1:8800)
-- Installed to `~/.local/share/vimpel/`
+- `VIMPEL_PORT`: override server port (default 8800; also reads `PCCHAT_PORT`, then `PORT`)
+- `VIMPEL_HOST`: bind address (default 127.0.0.1; set `0.0.0.0` to reach the server from other machines)
+- `VIMPEL_DATA_DIR`: data folder (default `~/.pcchat`; old `PCCHAT_*` names still work)
+- `OC_URL`: backend url for the tui (default http://127.0.0.1:8800)
+- `ESC_HOLD_MS`: how long esc has to be held before the response stops
+- installed to `~/.local/share/vimpel/`
 
 ## screenshots
 

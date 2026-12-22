@@ -13,9 +13,10 @@ are still added, so an agent can change how it behaves but not what the tools al
 Bindings (which chat uses which agent) live in .pcchat/agent_bindings.json.
 This module imports nothing from the rest of the backend, so config.py can use it.
 """
-import json, os, re, shutil, threading
+import hashlib, json, os, re, shutil, threading, time
 
-AGENTS_ROOT = os.path.expanduser(os.environ.get("AGENTS_ROOT", "~/agents"))
+AGENTS_ROOT = os.path.abspath(os.path.expanduser(
+    str(os.environ.get("AGENTS_ROOT") or "~/agents").strip() or "~/agents"))
 SOUL_DIR = ".soul"
 SESSIONS_DIR = ".sessions"
 SOUL_MAX_BYTES = 24 * 1024
@@ -23,15 +24,18 @@ SOUL_FILE_MAX_BYTES = 12 * 1024   # per file, the same limit OpenClaw uses for i
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # the same data folder config.py uses (VIMPEL_DATA_DIR, else PCCHAT_DATA, else PCCHAT_DIR, else ~/.pcchat).
 # Defined here, before anything reads it, so importing this module can't fail.
-_DATA = (os.environ.get("VIMPEL_DATA_DIR") or os.environ.get("PCCHAT_DATA")
-         or os.environ.get("PCCHAT_DIR") or os.path.join(os.path.expanduser("~"), ".pcchat"))
-_DATA = os.path.expanduser(_DATA)
+_DATA = (os.environ.get("VIMPEL_DATA_DIR") or os.environ.get("VIMPEL_DATA")
+         or os.environ.get("PCCHAT_DATA") or os.environ.get("PCCHAT_DIR")
+         or os.path.join(os.path.expanduser("~"), ".pcchat"))
+_DATA = os.path.abspath(os.path.expanduser(str(_DATA).strip() or os.path.join(os.path.expanduser("~"), ".pcchat")))
 BINDINGS = os.path.join(_DATA, "agent_bindings.json")
 
 
 def set_data_dir(data):
     global BINDINGS, _DATA
-    _DATA = os.path.expanduser(str(data))
+    if not str(data or "").strip():
+        return
+    _DATA = os.path.abspath(os.path.expanduser(str(data).strip()))
     BINDINGS = os.path.join(_DATA, "agent_bindings.json")
 _LOCK = threading.Lock()
 
@@ -53,6 +57,8 @@ class AgentError(ValueError):
 
 def check_name(name):
     n = str(name or "").strip().lower()
+    if n in ("con", "prn", "aux", "nul") or re.fullmatch(r"(com|lpt)[1-9]", n):
+        raise AgentError("that agent name is reserved")
     if not NAME_RE.match(n):
         raise AgentError("agent names use lowercase letters, digits, '-' and '_' (max 40 characters)")
     return n
@@ -67,7 +73,11 @@ def list_agents():
     out = []
     if not os.path.isdir(AGENTS_ROOT):
         return out
-    for name in sorted(os.listdir(AGENTS_ROOT)):
+    try:
+        names = sorted(os.listdir(AGENTS_ROOT))
+    except OSError:
+        return out
+    for name in names:
         d = os.path.join(AGENTS_ROOT, name)
         if NAME_RE.match(name) and os.path.isdir(os.path.join(d, SOUL_DIR)):
             out.append({"name": name, "path": d})
@@ -81,10 +91,15 @@ def create_agent(name):
     soul = os.path.join(d, SOUL_DIR)
     if os.path.exists(soul):
         raise AgentError(f"agent '{n}' already exists")
+    if os.path.exists(d) and not os.path.isdir(d):
+        raise AgentError(f"'{d}' exists and is not a folder")
     os.makedirs(soul, exist_ok=True)
     for fn in SOUL_FILES:
-        with open(os.path.join(soul, fn), "w", encoding="utf8") as f:
-            f.write(DEFAULT_SOUL[fn])
+        try:
+            with open(os.path.join(soul, fn), "x", encoding="utf8") as f:
+                f.write(DEFAULT_SOUL[fn])
+        except FileExistsError:
+            pass
     return {"name": n, "path": d}
 
 
@@ -98,15 +113,18 @@ def soul_text(name):
         return ""
     if not os.path.isdir(d):
         return ""
-    present = {f.lower(): f for f in os.listdir(d)}
+    try:
+        present = {f.lower(): f for f in sorted(os.listdir(d))}
+    except OSError:
+        return ""
     parts, used = [], 0
     for want in SOUL_FILES:
         fn = present.get(want)
         if not fn:
             continue
         try:
-            with open(os.path.join(d, fn), encoding="utf8", errors="replace") as f:
-                body = f.read().strip()
+            with open(os.path.join(d, fn), "rb") as f:
+                body = f.read(SOUL_FILE_MAX_BYTES + 1).decode("utf8", "replace").strip()
         except OSError:
             continue
         if not body:
@@ -130,18 +148,40 @@ def _read_bindings():
     try:
         with open(BINDINGS, encoding="utf8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # Quarantine instead of returning {}: the next bind() would otherwise
+        # overwrite every existing binding with just the new one.
+        try:
+            os.replace(BINDINGS, f"{BINDINGS}.corrupt-{int(time.time() * 1000)}")
+        except OSError:
+            pass
         return {}
+    except OSError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def bound_agent(sid):
     """The agent name a chat is bound to, or '' for none."""
-    return str(_read_bindings().get(str(sid), "") or "")
+    data = _read_bindings()
+    name = data.get(str(sid)) or data.get(_safe_sid(sid)) or ""
+    try:
+        return check_name(name) if name else ""
+    except AgentError:
+        return ""
+
+
+_SID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_WIN_RESERVED = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
 
 
 def _safe_sid(sid):
-    return re.sub(r"[^A-Za-z0-9_-]", "", str(sid or ""))[:64]
+    """Identical to config._safe_sid: valid ids map to themselves, anything
+    else to a deterministic placeholder (never the parent folder)."""
+    s = str(sid or "")
+    if _SID_RE.match(s) and s.lower() not in _WIN_RESERVED:
+        return s
+    return "_invalid-" + hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def session_dir(name, sid):
@@ -165,8 +205,8 @@ def bound_session_ids():
     out = []
     for sid, name in _read_bindings().items():
         try:
-            if os.path.isdir(session_dir(name, sid)):
-                out.append(_safe_sid(sid))
+            if _SID_RE.match(str(sid)) and os.path.isdir(session_dir(name, sid)):
+                out.append(str(sid))
         except AgentError:
             continue
     return out
@@ -174,23 +214,48 @@ def bound_session_ids():
 
 def bind(sid, name, legacy_dir=None):
     """Bind a conversation to an agent ('' unbinds it). When it is bound, its folder moves
-    from the old data folder (legacy_dir) into the agent's .sessions folder."""
+    from the old data folder (legacy_dir) into the agent's .sessions folder.
+
+    The folder moves BEFORE the binding is recorded, so a failed move never
+    leaves a binding pointing at an empty session folder."""
+    key = _safe_sid(sid)
+    checked = check_name(name) if name else ""
+    moved_from = None
     with _LOCK:
-        data = _read_bindings()
-        if name:
-            data[str(sid)] = check_name(name)
-        else:
-            data.pop(str(sid), None)
-        os.makedirs(os.path.dirname(BINDINGS), exist_ok=True)
-        tmp = BINDINGS + ".tmp"
-        with open(tmp, "w", encoding="utf8") as f:
-            json.dump(data, f)
-        os.replace(tmp, BINDINGS)
-    if name and legacy_dir and os.path.isdir(legacy_dir):
-        dst = session_dir(name, sid)
-        if not os.path.exists(dst):
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.move(legacy_dir, dst)
+        if checked and legacy_dir and os.path.isdir(legacy_dir):
+            dst = session_dir(checked, sid)
+            if os.path.abspath(legacy_dir) != os.path.abspath(dst) and not os.path.exists(dst):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(legacy_dir, dst)
+                moved_from = (dst, legacy_dir)
+        try:
+            data = _read_bindings()
+            if checked:
+                data[key] = checked
+            else:
+                data.pop(key, None)
+                data.pop(str(sid), None)
+            os.makedirs(os.path.dirname(BINDINGS) or ".", exist_ok=True)
+            tmp = f"{BINDINGS}.{os.getpid()}-{time.monotonic_ns()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf8") as f:
+                    json.dump(data, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, BINDINGS)
+            except BaseException:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+        except BaseException:
+            if moved_from:
+                try:
+                    shutil.move(moved_from[0], moved_from[1])
+                except OSError:
+                    pass
+            raise
 
 
 def workspace_for(sid):
@@ -207,8 +272,11 @@ def workspace_for(sid):
 def soul_stamp(sid):
     """A value that changes whenever the chat's agent soul changes, so the cached system
     prompt is rebuilt the moment a .soul file is edited (not a minute later)."""
-    name = bound_agent(sid) or default_agent()
-    d = os.path.join(agent_dir(name), SOUL_DIR)
+    try:
+        name = bound_agent(sid) or default_agent()
+        d = os.path.join(agent_dir(name), SOUL_DIR)
+    except AgentError:
+        return ""
     try:
         return str(max((os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d) if f.endswith(".md")), default=0))
     except OSError:
@@ -224,7 +292,10 @@ def default_agent():
     with /agent default, else 'default'."""
     env = os.environ.get("AGENT_DEFAULT", "").strip()
     if env:
-        return check_name(env)
+        try:
+            return check_name(env)
+        except AgentError:
+            pass
     try:
         with open(_default_file(), encoding="utf8") as f:
             saved = f.read().strip()
@@ -240,12 +311,20 @@ def set_default_agent(name):
     n = check_name(name)
     if n != "default" and n not in [a["name"] for a in list_agents()]:
         raise AgentError(f"no agent named '{n}' to make the default")
-    os.makedirs(_DATA, exist_ok=True)
-    target = _default_file()
-    tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf8") as f:
-        f.write(n + "\n")
-    os.replace(tmp, target)
+    with _LOCK:
+        os.makedirs(_DATA, exist_ok=True)
+        target = _default_file()
+        tmp = f"{target}.{os.getpid()}-{time.monotonic_ns()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf8") as f:
+                f.write(n + "\n")
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     return n
 
 
@@ -261,6 +340,9 @@ def ensure_default(seed_system=""):
     if seed_system and str(seed_system).strip():
         seeded["identity.md"] = "# Identity\n\n" + str(seed_system).strip() + "\n"
     for fn in SOUL_FILES:
-        with open(os.path.join(soul, fn), "w", encoding="utf8") as f:
-            f.write(seeded[fn])
+        try:
+            with open(os.path.join(soul, fn), "x", encoding="utf8") as f:
+                f.write(seeded[fn])
+        except FileExistsError:
+            pass
     return n

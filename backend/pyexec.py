@@ -31,7 +31,7 @@ will not see that.  Treat "auto-run" as "looks safe", not "is safe".  A real
 boundary means running the script as an unprivileged user or inside a
 container — that is deliberately out of scope here.
 """
-import ast, json, os, subprocess, sys, threading, time
+import ast, json, os, re, signal, subprocess, sys, threading, time, uuid
 
 from backend import config as C
 
@@ -244,6 +244,8 @@ def snapshot(root):
     """relpath -> (mtime_ns, size) for every file under root."""
     out = {}
     for dirpath, dirnames, filenames in os.walk(root):
+        if len(out) > 20000:
+            break
         dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__", ".ipynb_checkpoints")]
         for fn in filenames:
             p = os.path.join(dirpath, fn)
@@ -268,7 +270,7 @@ def safe_script_name(name):
     """Turn a requested file name into a plain file name inside the workspace."""
     name = os.path.basename(str(name or "").strip())
     name = "".join(ch for ch in name if ch.isalnum() or ch in "._-")
-    if not name:
+    if not name or name in (".py", ".", ".."):
         name = "script.py"
     if not name.endswith(".py"):
         name += ".py"
@@ -282,6 +284,8 @@ def parse_commands(raw):
     comments are dropped, and a line ending in a backslash is joined with
     the next one so a wrapped command still works.
     """
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()][:MAX_COMMANDS]
     s = str(raw or "").strip()
     if not s:
         return []
@@ -324,6 +328,19 @@ def _clip(stream, limit):
     return stream, False
 
 
+def _kill_tree(proc):
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 class Stopped(Exception):
     """A run step was stopped by the user pressing stop."""
 
@@ -338,10 +355,16 @@ def _emit(emit, event):
 
 
 def _pump(stream, sink, emit, event, n):
-    """Read one pipe line by line. Every line is kept; each one is also emitted as it arrives."""
+    """Read one pipe line by line, keeping only the tail (a runaway print
+    loop must not eat the server's memory); lines are emitted as they arrive."""
+    kept = 0
+    cap = max(65536, int(C.PY_OUTPUT_MAX or 0) * 2)
     try:
         for line in iter(stream.readline, ""):
             sink.append(line)
+            kept += len(line)
+            while kept > cap and len(sink) > 1:
+                kept -= len(sink.pop(0))
             if emit is not None and len(sink) <= STREAM_MAX_LINES:
                 _emit(emit, {"t": event, "n": n, "text": line})
     except Exception:
@@ -372,8 +395,10 @@ def _run_step(kind, label, target, workspace, timeout, env, emit=None, n=0, stop
         else:
             argv, shell = target, True
         proc = subprocess.Popen(argv, shell=shell, cwd=workspace, env=env,
+                                stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, errors="replace", bufsize=1)
+                                text=True, errors="replace", bufsize=1,
+                                start_new_session=(os.name == "posix"))
         readers = [
             threading.Thread(target=_pump, args=(proc.stdout, out_lines, emit, "py_stdout", n), daemon=True),
             threading.Thread(target=_pump, args=(proc.stderr, err_lines, emit, "py_stderr", n), daemon=True),
@@ -388,10 +413,7 @@ def _run_step(kind, label, target, workspace, timeout, env, emit=None, n=0, stop
                     break
                 except subprocess.TimeoutExpired:
                     if stop_event is not None and stop_event.is_set():
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                        _kill_tree(proc)
                         try:
                             proc.wait(timeout=5)
                         except Exception:
@@ -400,7 +422,7 @@ def _run_step(kind, label, target, workspace, timeout, env, emit=None, n=0, stop
                     if time.monotonic() >= deadline:
                         timed_out = True
                         code_out = 124
-                        proc.kill()
+                        _kill_tree(proc)
                         proc.wait()
                         break
         except Stopped:
@@ -486,16 +508,27 @@ def run_batch(workspace, code=None, filename=None, commands=None, timeout=None, 
     It may be called from several threads at once, so it must be thread-safe.
     The returned result is the same with or without it.
     """
-    timeout = int(timeout or C.PY_TIMEOUT)
+    try:
+        timeout = int(float(timeout)) if timeout else int(C.PY_TIMEOUT)
+    except (TypeError, ValueError, OverflowError):
+        timeout = int(C.PY_TIMEOUT)
+    timeout = max(1, min(timeout, 3600))
     os.makedirs(workspace, exist_ok=True)
     before = snapshot(workspace)
     cmds = parse_commands(commands)
     steps = []
 
-    budget = int(C.E("PYTHON_BATCH_TIMEOUT", str(C.PY_TIMEOUT * 3)))
-    deadline = time.monotonic() + max(1, budget)
+    try:
+        budget = int(float(C.E("PYTHON_BATCH_TIMEOUT", str(C.PY_TIMEOUT * 3))))
+    except (TypeError, ValueError, OverflowError):
+        budget = int(C.PY_TIMEOUT) * 3
+    deadline = time.monotonic() + max(1, min(budget, 7200))
 
-    env = dict(os.environ)
+    # Model-run code gets the user's environment minus credentials: provider
+    # keys live in the backend's env and a script has no business reading them.
+    _secret = re.compile(r"(?i)(api[_-]?key|access[_-]?token|secret|password|passwd|"
+                         r"private[_-]?key|auth[_-]?token|bearer)")
+    env = {k: v for k, v in os.environ.items() if not _secret.search(k)}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -510,7 +543,7 @@ def run_batch(workspace, code=None, filename=None, commands=None, timeout=None, 
             script_rel = safe_script_name(filename)
             run_target = os.path.join(workspace, script_rel)
         else:
-            run_target = os.path.join(workspace, ".pcchat_run.py")
+            run_target = os.path.join(workspace, ".pcchat_run_%s.py" % uuid.uuid4().hex[:8])
         with open(run_target, "w", encoding="utf-8") as f:
             f.write(code)
         try:

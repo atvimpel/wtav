@@ -100,8 +100,21 @@ export function terminalInk(spec: string | undefined): (s: string) => string {
   const v = String(spec ?? "").trim();
   if (!v) return (s: string) => s;
   if (v === "dim") return (s: string) => `\x1b[2m${s}\x1b[22m`;
-  if (v.startsWith("bg:")) return (s: string) => `\x1b[${v.slice(3)}m${s}\x1b[49m`;
-  if (/^[\d;]+$/.test(v)) return (s: string) => `\x1b[${v}m${s}\x1b[39m`;
+  // a spec can carry more than a colour ("1;96" is bold cyan): every attribute it sets
+  // has to be closed again, or the rest of the terminal keeps the bold
+  const close = (codes: string, tail: string): string => {
+    const parts = codes.split(";").map((p) => Number(p));
+    let out = tail;
+    if (parts.includes(1) || parts.includes(2)) out = "\x1b[22m" + out;
+    if (parts.includes(3)) out = "\x1b[23m" + out;
+    if (parts.includes(4)) out = "\x1b[24m" + out;
+    return out;
+  };
+  if (v.startsWith("bg:")) {
+    const codes = v.slice(3);
+    return (s: string) => `\x1b[${codes}m${s}${close(codes, "\x1b[49m")}`;
+  }
+  if (/^[\d;]+$/.test(v)) return (s: string) => `\x1b[${v}m${s}${close(v, "\x1b[39m")}`;
   return (s: string) => s;
 }
 
