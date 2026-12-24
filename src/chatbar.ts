@@ -71,7 +71,6 @@ export function chatBarHiddenLines(text: string, contentWidth: number): number {
 export interface ChatBarRightOpts {
   text: string;
   hidden: number;
-  imageCount: number;
   width: number;
   now?: number;
   pasteFlashAt?: number;
@@ -86,7 +85,6 @@ export function chatBarRightText(o: ChatBarRightOpts): string {
   const counter = chatBarCounter(len);
   if (counter.text) parts.push(counter.over ? err(counter.text) : dimFn(counter.text));
   if (CFG.tokenEstimate && len > 0) parts.push(dimFn(chatBarTokenText(len)));
-  if (o.imageCount > 0) parts.unshift(accentInk()(`img ×${o.imageCount}`));
   if (CFG.multiLineIndicator && o.hidden > 0) parts.push(dimFn(`+${o.hidden} more`));
   const now = o.now ?? Date.now();
   const flashAt = o.pasteFlashAt ?? 0;
@@ -381,10 +379,9 @@ export class ChatBar implements Component {
     this.lastLen = text.length;
 
     const now = Date.now();
-    const images = this.state.getImages();
     const hidden = chatBarHiddenLines(text, width);
     const right = chatBarRightText({
-      text, hidden, imageCount: images.length, width, now,
+      text, hidden, width, now,
       pasteFlashAt: this.pasteFlashAt, pasteChars: this.pasteChars,
     });
 

@@ -12,6 +12,7 @@ import { ThinkingBlock } from "./thinking.ts";
 import { ImageBlock, type ImageRef } from "./image-block.ts";
 import { toolArgSummary, toolResultSummary } from "./tool-summary.ts";
 import { RunStatusLine } from "./run-status.ts";
+import { greyShimmer } from "./shimmer.ts";
 import { RAIL, railRow } from "./layout.ts";
 import { toolVerb, thinkVerb, nextThinkVerb } from "./verbs.ts";
 import { basename } from "node:path";
@@ -458,6 +459,8 @@ export class ToolCard implements Component {
     this.cacheKey = "";
   }
   render(width: number, compact = false, lead = BRANCH.mid.lead, cont = BRANCH.mid.cont): string[] {
+    // the running title shimmers, so it is rebuilt every frame instead of cached
+    if (this.state === "running") return this.buildLines(width, compact, lead, cont);
     const key = `${width}|${compact ? 1 : 0}|${lead}|${cont}|${this.state}|${this.secs}|${this.out.length}|${this.view.expandTools ? 1 : 0}`;
     if (key === this.cacheKey) return this.cacheLines;
     const lines = this.buildLines(width, compact, lead, cont);
@@ -471,7 +474,8 @@ export class ToolCard implements Component {
     // summary for the call when the server sent one, otherwise a verb + target sentence.
     // no parenthesised args here — those go on their own detail line underneath.
     const title = this.label?.summary || this.narr || [verbOf(this.name, this.label), this.target].filter(Boolean).join(" ");
-    const header = `${lead}${callGlyph(this.state)} ${bold(title)}`;
+    // a call that is still going shimmers like the run line above the composer
+    const header = `${lead}${callGlyph(this.state)} ${this.state === "running" ? greyShimmer(title) : bold(title)}`;
     const lines = [truncateToWidth(header, width)];
     if (argSummary) lines.push(truncateToWidth(`${cont}  ${dim(argSummary)}`, width));
     
@@ -513,7 +517,8 @@ export class ToolGroup implements Component {
     if (cards.length <= 1) return cards.flatMap((c) => c.render(width, !this.view.expandTools, BRANCH.mid.lead, BRANCH.mid.cont));
     const key = `${width}|${this.view.expandTools ? 1 : 0}|${cards.length}|` +
       cards.map((c) => c.state + ":" + c.secs + ":" + c.out.length).join(",");
-    if (key === this.cacheKey) return this.cacheLines;
+    // a running call shimmers: rebuild while one is going
+    if (!cards.some((c) => c.state === "running") && key === this.cacheKey) return this.cacheLines;
     const expanded = this.view.expandTools;
     
     // collapsed: each call gets its own row on the rail, the compact form (title + args, no result)
@@ -680,6 +685,9 @@ export class ChatView extends Container {
 
   beginRun() {
     this.headerShown = false;
+    // a queued message taking the next turn of the same run: keep the run line's clock going
+    const continuing = Boolean(this.runStatus.isRunning() ||
+      (this.run && this.run.idleAt && Date.now() - this.run.idleAt < 5000));
     if (this.run && !this.run.receipted && this.run.idleAt && Date.now() - this.run.idleAt < 5000) {
       this.run.idleAt = 0;
     } else {
@@ -691,7 +699,7 @@ export class ChatView extends Container {
     this.status.thinkVerb = thinkVerb();
     this.status.resetRunTokens();
     this.status.setMode("BUSY");
-    this.runStatus.start(this.status.thinkVerb);
+    this.runStatus.start(this.status.thinkVerb, continuing);
   }
 
   private ensureGap(role: Role) {
@@ -777,6 +785,7 @@ export class ChatView extends Container {
     this.title = ""; this.lastRole = ""; this.transcript = [];
     this.lastCodeBlock = null; this.lastReply = "";
     this.run = null; this.lastFinish = null; this.estChars = 0;
+    this.runStatus.stop();
   }
 
   toggleThinking() {
@@ -914,6 +923,9 @@ export class ChatView extends Container {
             this.run.calls.push({ name: String(c.name || ""), t0: Date.now(), t1: null, failed: false });
           }
         }
+        // the run line names the tool that is about to work
+        const firstTool = ((ev.calls ?? []) as { name?: string }[]).find((c) => c.name && c.name !== "set_status");
+        if (firstTool?.name) this.runStatus.setToolName(String(firstTool.name));
         break;
       }
       case "tool": {
@@ -926,6 +938,10 @@ export class ChatView extends Container {
           this.attachCard(card);
         }
         card.finish(String(ev.out ?? ""), Boolean(ev.denied));
+        // another tool still running: name it. none left: back to thinking
+        const still = [...this.cards.values()].filter((c) => c.state === "running");
+        if (still.length) this.runStatus.setToolName(still[still.length - 1].name);
+        else this.runStatus.setVerb(this.status.thinkVerb);
         // a hidden tool call still shows when it fails, if keepFailedTools is on in /settings
         if (this.hiddenCards.has(card) && (card.state === "failed" || card.state === "denied") && CFG.keepFailedTools) {
           this.hiddenCards.delete(card);
@@ -1012,7 +1028,18 @@ export class ChatView extends Container {
   abort() {
     this.addSystem("run aborted");
     this.status.update({ t: "status", phase: "done", detail: "aborted" });
+    this.status.clearLiveTool();
+    this.status.setMode("IDLE");
+    this.runStatus.stop();
     if (this.run) this.run.idleAt = Date.now();
+  }
+
+  // a run ended without a finish() we could see (stream dropped, snapshot says idle):
+  // drop the live line and any live tool so nothing is left sitting above the composer
+  clearRun() {
+    this.status.clearLiveTool();
+    this.status.setMode("IDLE");
+    this.runStatus.stop();
   }
 }
 export { diffDim, diffBold, diffRed, diffGreen, ocDurFine };

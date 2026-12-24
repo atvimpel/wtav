@@ -376,12 +376,16 @@ def _pump(stream, sink, emit, event, n):
             pass
 
 
-def _run_step(kind, label, target, workspace, timeout, env, emit=None, n=0, stop_event=None):
+def _run_step(kind, label, target, workspace, timeout, env, emit=None, n=0, stop_event=None,
+              stdin_data=None):
     """Run one step, streaming its output line by line through emit as it arrives.
     Raises Stopped when the user pressed stop: the child is killed first,
     so stop does not wait for the step to finish. Was: proc.wait(timeout)
     blocked with no stop check, and StopRequested raised in a _pump thread
     was swallowed by _pump's except-pass, so stop during run_python did nothing.
+
+    stdin_data, when given, is piped into ``python3 -`` — the source never touches
+    disk, so a burner script cannot pile up in the workspace or anywhere else.
     """
     t0 = time.monotonic()
     _emit(emit, {"t": "py_step", "n": n, "kind": kind, "label": label, "status": "start"})
@@ -390,15 +394,32 @@ def _run_step(kind, label, target, workspace, timeout, env, emit=None, n=0, stop
     timed_out = False
     failed = ""
     try:
-        if kind == "python":
+        if kind == "python" and stdin_data is not None:
+            argv, shell = [sys.executable, "-u", "-"], False
+        elif kind == "python":
             argv, shell = [sys.executable, "-u", target], False
         else:
             argv, shell = target, True
         proc = subprocess.Popen(argv, shell=shell, cwd=workspace, env=env,
-                                stdin=subprocess.DEVNULL,
+                                stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, errors="replace", bufsize=1,
                                 start_new_session=(os.name == "posix"))
+        if stdin_data is not None and proc.stdin is not None:
+            # written from its own thread: a big script would otherwise block the caller
+            # before it starts reading output. closing stdin lets python run.
+            def _feed(pipe=proc.stdin, data=stdin_data):
+                try:
+                    pipe.write(data)
+                    pipe.flush()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            threading.Thread(target=_feed, daemon=True).start()
         readers = [
             threading.Thread(target=_pump, args=(proc.stdout, out_lines, emit, "py_stdout", n), daemon=True),
             threading.Thread(target=_pump, args=(proc.stderr, err_lines, emit, "py_stderr", n), daemon=True),
@@ -541,21 +562,36 @@ def run_batch(workspace, code=None, filename=None, commands=None, timeout=None, 
     if code.strip():
         if filename:
             script_rel = safe_script_name(filename)
-            run_target = os.path.join(workspace, script_rel)
-        else:
-            run_target = os.path.join(workspace, ".pcchat_run_%s.py" % uuid.uuid4().hex[:8])
-        with open(run_target, "w", encoding="utf-8") as f:
-            f.write(code)
+        # the source goes straight into `python3 -` on stdin: no file is written anywhere,
+        # so an agent's folder never fills with throwaway .py scripts. a script that asks
+        # for __file__ is the one exception and gets a real file in scratch (outside the
+        # workspace, in the data folder) that is removed again right after the run.
+        script_path = None
+        if "__file__" in code:
+            scratch = None
+            try:
+                scratch = C.scratch_for(os.path.basename(os.path.normpath(workspace)))
+                os.makedirs(scratch, exist_ok=True)
+            except OSError:
+                scratch = None
+            if scratch:
+                script_path = os.path.join(scratch, script_rel or ("run_%s.py" % uuid.uuid4().hex[:8]))
+                try:
+                    with open(script_path, "w", encoding="utf-8") as f:
+                        f.write(code)
+                except OSError:
+                    script_path = None
         try:
             if stop_event is not None and stop_event.is_set():
                 raise Stopped("stopped by user")
             steps.append(_run_step("python", script_rel or "inline script",
-                                   run_target, workspace, min(timeout, max(1, int(remaining()))),
-                                   env, emit=on_event, n=len(steps) + 1, stop_event=stop_event))
+                                   script_path or "-", workspace, min(timeout, max(1, int(remaining()))),
+                                   env, emit=on_event, n=len(steps) + 1, stop_event=stop_event,
+                                   stdin_data=None if script_path else code))
         finally:
-            if not script_rel:
+            if script_path:
                 try:
-                    os.remove(run_target)
+                    os.remove(script_path)
                 except OSError:
                     pass
 
@@ -573,8 +609,6 @@ def run_batch(workspace, code=None, filename=None, commands=None, timeout=None, 
 
     after = snapshot(workspace)
     changed = diff(before, after)
-    if script_rel:
-        changed = [p for p in changed if p != script_rel]
 
     for i, st in enumerate(steps, 1):
         st["n"] = i

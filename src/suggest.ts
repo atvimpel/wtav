@@ -1,4 +1,4 @@
-import { readdirSync, type Dirent } from "node:fs";
+import { readdirSync, statSync, type Dirent } from "node:fs";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 import type { Suggestion } from "./composer.ts";
@@ -27,9 +27,11 @@ export const SLASH: Suggestion[] = [
   { label: "depth", value: "/depth", description: "tool detail for this chat: hide, show or expand" },
   { label: "thinking", value: "/thinking", description: "show or hide my brain noises" },
   { label: "progress", value: "/progress", description: "the plan, or: next, finish, edit, clear" },
-  { label: "approvals", value: "/approvals", description: "ask before each tool runs, or just let it rip" },
+  { label: "behave", value: "/behave", description: "how it acts (asks first · auto · accept-edits · plan) and replies" },
+  { label: "tpt", value: "/tpt", description: "tell me what to do on your desktop: /tpt <task> (locks to the vision model) · /tpt off ends it" },
   // view
-  { label: "output", value: "/output", description: "expand or squish tool output" },
+  { label: "output", value: "/output", description: "expand or collapse tool cards in this chat" },
+  { label: "rewind", value: "/rewind", description: "put the workspace back to how it was before a turn" },
   { label: "scroll", value: "/scroll", description: "switch between the terminal's scrolling and the app's own viewport" },
   { label: "copy", value: "/copy", description: "grab the last code block" },
   { label: "copy-reply", value: "/copy-reply", description: "grab my last reply" },
@@ -48,60 +50,91 @@ export const SLASH: Suggestion[] = [
 export function slashSuggest(token: string, start: number): Suggestion[] {
   if (start !== 0 || !token.startsWith("/")) return [];
   const q = token.slice(1).toLowerCase();
-  return SLASH.filter((s) => s.label.startsWith(q));
+  return [...SLASH, ...CUSTOM_SLASH].filter((s) => s.label.startsWith(q));
+}
+
+// commands added from <data>/commands/*.md; index.ts fills this once the server answers /api/commands
+export let CUSTOM_SLASH: Suggestion[] = [];
+export function setCustomCommands(list: { name: string; description: string }[]): void {
+  CUSTOM_SLASH = list.map((c) => ({
+    label: c.name,
+    value: "/" + c.name + " ",
+    description: c.description || "custom command",
+  }));
 }
 
 const SKIP = new Set([".git", "node_modules", ".DS_Store"]);
 const MAX_FILES = 200;
 // the directory listing is cached: the composer asks for suggestions on every frame,
 // and a readdir on the UI thread for every keystroke made typing stutter
-const dirCache = new Map<string, { at: number; entries: Dirent[] }>();
+const dirCache = new Map<string, { at: number; entries: { name: string; isDir: boolean }[] }>();
 const DIR_CACHE_MS = 2000;
+
+function listDir(abs: string): { name: string; isDir: boolean }[] {
+  const hit = dirCache.get(abs);
+  if (hit && Date.now() - hit.at < DIR_CACHE_MS) return hit.entries;
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(abs, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out = entries.map((e) => {
+    let isDir = e.isDirectory();
+    // a symlink to a folder should complete like a folder
+    if (!isDir && e.isSymbolicLink()) {
+      try { isDir = statSync(resolve(abs, e.name)).isDirectory(); } catch { isDir = false; }
+    }
+    return { name: e.name, isDir };
+  });
+  if (dirCache.size > 50) dirCache.clear();
+  dirCache.set(abs, { at: Date.now(), entries: out });
+  return out;
+}
 
 export function fileSuggest(token: string): Suggestion[] {
   const rest = token.slice(1);
   const slash = rest.lastIndexOf("/");
   const dirPart = slash >= 0 ? rest.slice(0, slash + 1) : "";
   const base = (slash >= 0 ? rest.slice(slash + 1) : rest).toLowerCase();
+  // the server expands @~/… and @/abs; keep the listing on the same folder
+  const from = dirPart.startsWith("~/")
+    ? resolve(homedir(), dirPart.slice(2))
+    : dirPart.startsWith("/") ? resolve(dirPart) : resolve(process.cwd(), dirPart || ".");
 
-  let entries: Dirent[];
-  const cached = dirCache.get(dirPart);
-  if (cached && Date.now() - cached.at < DIR_CACHE_MS) {
-    entries = cached.entries;
-  } else {
-    try {
-      entries = readdirSync(resolve(process.cwd(), dirPart), { withFileTypes: true });
-    } catch {
-      return [];
-    }
-    if (dirCache.size > 50) dirCache.clear();
-    dirCache.set(dirPart, { at: Date.now(), entries });
-  }
+  const entries = listDir(from);
+  if (!entries.length) return [];
 
-  const out: Suggestion[] = [];
+  const home = homedir();
+  const out: { s: Suggestion; rank: number; dir: boolean }[] = [];
   for (const e of entries) {
-    const name = e.name;
+    const { name, isDir } = e;
     const lower = name.toLowerCase();
-    if (!lower.startsWith(base)) continue;
+    // prefix matches first, then anything containing the typed text
+    const rank = lower.startsWith(base) ? 0 : base && lower.includes(base) ? 1 : -1;
+    if (rank < 0) continue;
     if (name.startsWith(".") && !base.startsWith(".")) continue;
-    if (SKIP.has(name) && !(base && lower.startsWith(base))) continue;
-    const isDir = e.isDirectory();
-    // insert the path as ~/… (or absolute outside home), with no "@": the @ only starts the search
-    const abs = resolve(process.cwd(), dirPart, name);
-    const home = homedir();
+    if (SKIP.has(name) && !lower.startsWith(base)) continue;
+    // insert the path as @~/… (or @/abs outside home): the server expands @path into the file's text
+    const abs = resolve(from, name);
     const shown = abs === home || abs.startsWith(home + "/") ? "~" + abs.slice(home.length) : abs;
     out.push({
-      label: isDir ? name + "/" : name,
-      value: shown + (isDir ? "/" : " "),
-      description: isDir ? "folder" : "file",
+      rank,
+      dir: isDir,
+      s: {
+        label: isDir ? name + "/" : name,
+        value: "@" + shown + (isDir ? "/" : " "),
+        description: isDir ? "folder" : "file",
+      },
     });
   }
 
   out.sort((a, b) => {
-    if (a.description !== b.description) return a.description === "folder" ? -1 : 1;
-    return a.label.localeCompare(b.label);
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.dir !== b.dir) return a.dir ? -1 : 1;
+    return a.s.label.localeCompare(b.s.label, undefined, { sensitivity: "base" });
   });
-  return out.slice(0, MAX_FILES);
+  return out.slice(0, MAX_FILES).map((x) => x.s);
 }
 
 export function suggestFor(token: string, start: number): Suggestion[] {

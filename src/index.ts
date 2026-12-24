@@ -12,19 +12,19 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { ContextOverlay } from "./context-overlay.ts";
 import { ChatView, parseGitStatus, pushPromptHistory } from "./chat.ts";
-import { findImagePaths, imageMime, MAX_IMAGE_BYTES } from "./attach.ts";
+import { findImagePaths, imageMime, MAX_IMAGE_BYTES, clipboardImage, clipboardText } from "./attach.ts";
 import { type ImageRef } from "./image-block.ts";
-import { streamChat, uploadAttachment, type AttMeta, streamBus, postStop, waitForStop, newSid, listModels, listSessions, loadSession, getConfig, getContext, postConfig, postChatSettings, postQueue, injectQueue, getQueue, clearQueue, modelLabelFromList, type ModelList, type SessionRow, type ChatEvent, type QueueRow } from "./client.ts";
+import { streamChat, uploadAttachment, type AttMeta, streamBus, postStop, postTouchpoint, waitForStop, newSid, listModels, listSessions, loadSession, getConfig, getContext, postConfig, postChatSettings, postQueue, injectQueue, getQueue, clearQueue, modelLabelFromList, listRewind, postRewind, listCommands, type ModelList, type SessionRow, type ChatEvent, type QueueRow } from "./client.ts";
 import { openPicker, pickerOpen } from "./picker.ts";
 import { CFG, ocDur, ocRand, ORANGE_RAMP, animMs, animOn, boltStops, warmSgr, paintTerminal, setSetting, onSettingChange } from "./theme.ts";
 import { ocGreeterBlock, ocSessionTip, LaunchCard } from "./greeter.ts";
 import { clampEffort, effortName, effortSettings, effortPickerItems, parseEffort, effortSummary, type EffortLevel } from "./effort.ts";
 import { ChatBarChips, QueueBar, chatBarBorderColor, chatBarShortIds, type ChatBarSeg } from "./chatbar.ts";
 import { Composer, normalizeKey } from "./composer.ts";
-import { suggestFor } from "./suggest.ts";
+import { suggestFor, setCustomCommands, SLASH } from "./suggest.ts";
 import { SettingsPanel } from "./settings.ts";
 import { VERBOSE_FROM_TOOLS, VERBOSE_NAMES, type VerboseMode, type ThinkMode } from "./chat.ts";
-import { EffortBoltPanel, chargedAt } from "./slider.ts";
+import { EffortBoltPanel, ModePanel, chargedAt } from "./slider.ts";
 import { Questionnaire, parseAsk, type AskQuestion } from "./questionnaire.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { ocAwayDigest, ocSeenRead, ocSeenWrite } from "./receipt.ts";
@@ -35,14 +35,24 @@ import { recordPrompt, recordTokens, renderStats } from "./stats.ts";
 
 const usage = createUsageStore(usageFile());
 
+// custom slash commands live in <data>/commands/*.md; fetched once the server is up
+let customCmds: { name: string; description: string }[] = [];
+void listCommands().then((cs) => { customCmds = cs; setCustomCommands(cs); }).catch(() => {});
+
 let chatBarBusy = false;
 
 const HELP = [
   "**commands:**",
   "- **/shell <command>** — run a command in your local shell; the output shows here and the agent doesn't see it",
   "- **/queue** — clear queued messages · Ctrl-Enter sends the oldest into the reply in progress",
+  "- **/tpt <what you want>** — the agent uses your desktop to do that, for 15 min, locked to the vision model (Nemotron 3.5 Super VL) · **/tpt on [minutes] [observe|navigate|input]** sets the time and scopes (input = click and type, asked every time) · **/tpt off** ends it · **/tpt** shows what's on",
   "- **/history** — pick a past prompt to load it into the composer, edit it, and send it as a new message · esc cancels the edit",
   "- **/stats** — prompts and tokens in/out per day as a contribution grid, saved to the data folder's usage.json",
+  "- **/rewind** — a snapshot of the workspace is saved before each turn; pick one to put the files back. undone files are rewritten, files added since are removed",
+  "- **your own commands** — a markdown file in the data folder's commands/ becomes a slash command, e.g. commands/review.md -> **/review** · $ARGUMENTS is replaced by what you typed after it",
+  "- **hooks** — executable scripts in the data folder's hooks/turn_start, pre_tool, post_tool and turn_end run on those events (JSON on stdin, cwd is the workspace) · a pre_tool hook exiting 2 blocks the call",
+  "- **@file** — type @ in the composer to pick a file; its text is read into the prompt",
+  "- **headless** — **vimpel -p \"do the thing\"** answers on stdout, no TUI · --json for events · --yolo to auto-approve · --sid <id> to continue a chat",
   "- **chat bar** — input border dims when idle, accent while the agent is busy · below the input: session · think · run status · current time, plus char count · ≈tok · +N more · 📋 paste flash · empty box shows a rotating hint",
   "- **Ctrl-o** — scroll mode · j/k lines · Ctrl-d/Ctrl-u half page · gg/G top/bottom · / find · q/Esc back to typing · mouse wheel works too, Shift-drag still selects\n",
   "- **Tab** — autocomplete below the input (slash commands on `/`, file paths elsewhere) · ↑↓ pick · Enter/Tab apply · Esc dismiss",
@@ -120,11 +130,14 @@ const chatBarState = {
     // once a reply has finished, the bar shows just its result (time and tools are on the receipt)
     if (on("done") && !chatBarBusy && lastDone && lastDone.bits) segs.push({ p: 0, t: lastDone.isError ? "✗ error" : "✓ done", k: lastDone.isError ? "red" : "dim" });
     if (on("agent") && agent && showAgentInBar) segs.push({ p: -1, t: agent, k: "agent" });
+    // the thinking level sits next to the name from 2 (Mid) up: below that the bar stays quiet.
+    // at 5 (Hypercode) the label carries the charged shimmer, like the think segment does
+    if (on("agent") && effort >= 2) segs.push({ p: -0.9, t: effortSegText(), k: "effort" });
     const boltText = boltSegText();
     if (on("bolt") && boltText) segs.push({ p: 1.5, t: boltText, k: "bolt" });
     if (on("thinking")) segs.push({ p: 2, t: thinkSegText(), k: "dim" });
     if (on("clock")) segs.push({ p: 0, t: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), k: "dim" });
-    if (on("incognito") && incognito) segs.push({ p: 3, t: "incognito", k: "session" });
+    if (on("incognito") && incognito) segs.push({ p: 3, t: "incognito · no images", k: "session" });
     // moved out of the old standalone status bar: active model and the run summary.
     // tokens in/out live only in run-status.ts's rule above the composer now — that one is
     // the accurate, live-updating count (it includes the in-flight streaming draft); this
@@ -287,18 +300,7 @@ type PendingImage = { ref: ImageRef; upload: Promise<AttMeta | null> };
 let pendingImages: PendingImage[] = [];
 let shownImages: ImageRef[] = [];   // drawn under our own message when the server echoes it back
 
-function attachImage(path: string): void {
-  const name = basename(path);
-  const mime = imageMime(path);
-  if (!mime) {
-    view.showToast(`${name} isn't a picture (png, jpg, gif or webp)`);
-    return;
-  }
-  let bytes: Buffer;
-  try { bytes = readFileSync(path); } catch {
-    view.showToast(`can't read ${name}`);
-    return;
-  }
+function attachBytes(name: string, mime: string, bytes: Buffer): void {
   if (bytes.length > MAX_IMAGE_BYTES) {
     view.showToast(`${name} is over 8 MB`);
     return;
@@ -313,8 +315,25 @@ function attachImage(path: string): void {
   tui.requestRender();
 }
 
+function attachImage(path: string): void {
+  const name = basename(path);
+  const mime = imageMime(path);
+  if (!mime) {
+    view.showToast(`${name} isn't a picture (png, jpg, gif or webp)`);
+    return;
+  }
+  let bytes: Buffer;
+  try { bytes = readFileSync(path); } catch {
+    view.showToast(`can't read ${name}`);
+    return;
+  }
+  attachBytes(name, mime, bytes);
+}
+
 
 const planBar = new PlanBar();
+// the plan bar's current step shimmers while a reply is running, like the run line
+planBar.isActive = () => busy || liveRemote || chatBarBusy;
 let planEditing = false;
 
 // ---- message queue: enter while a reply is going parks the message, ctrl+enter pulls it in ----
@@ -327,7 +346,7 @@ function setQueue(rows?: QueueRow[] | null): void {
 
 async function queuePrompt(text: string): Promise<void> {
   try {
-    const r = await postQueue(sid, /(^|\s)@\S/.test(text) ? `[working directory: ${process.cwd()}]\n\n${text}` : text);
+    const r = await postQueue(sid, hasPath(text) ? `[working directory: ${process.cwd()}]\n\n${text}` : text);
     setQueue(r.queue);
     view.showToast("queued · ctrl+↵ puts it into the reply in progress");
   } catch (e) { view.showToast(`could not queue it: ${e}`); }
@@ -375,6 +394,13 @@ editor.onPaste = (text: string) => {
   const found = findImagePaths(text);
   for (const p of found.paths) attachImage(p);
   return found.text;
+};
+
+// ctrl+v: a picture on the clipboard becomes an attachment, text goes in like a normal paste
+editor.onClipboardPaste = () => {
+  const pic = clipboardImage();
+  if (pic) { attachBytes(pic.name, pic.mime, pic.bytes); return; }
+  return clipboardText();
 };
 
 
@@ -425,7 +451,7 @@ function setPlan(p: unknown) {
   planBar.set(plan);
   tui.requestRender();
 }
-async function planAction(action: "next" | "finish" | "clear" | "edit", extra: { steps?: string[] } = {}) {
+async function planAction(action: "next" | "skip" | "finish" | "clear" | "edit", extra: { steps?: string[] } = {}) {
   if (busy) return view.showToast("wait for the reply to finish first");
   try {
     const r = await postPlan(sid, action, extra);
@@ -566,9 +592,10 @@ let focused = true;
 const HYPERCODE = 5;
 let hotTimer: ReturnType<typeof setInterval> | null = null;
 function syncHotTimer(): void {
-  const wanted = (effort === HYPERCODE || busy) && animOn();
+  // a running reply always ticks: elapsed has to move even with animations off
+  const wanted = busy || chatBarBusy || (effort === HYPERCODE && animOn());
   if (wanted && !hotTimer) {
-    hotTimer = setInterval(() => tui.requestRender(), animMs(90));
+    hotTimer = setInterval(() => tui.requestRender(), animOn() ? animMs(90) : 250);
     (hotTimer as any).unref?.();
   } else if (!wanted && hotTimer) {
     clearInterval(hotTimer);
@@ -577,6 +604,19 @@ function syncHotTimer(): void {
 }
 function thinkSegText(): string {
   const word = "think " + effortName(effort).toLowerCase();
+  if (effort !== HYPERCODE) return word;
+  const phase = (Date.now() / 900) % 1;
+  return Array.from(word)
+    .map((ch, k) => {
+      const [r, g, b] = chargedAt(phase - k * 0.06);
+      return `\x1b[38;2;${r};${g};${b}m${ch}\x1b[39m`;
+    })
+    .join("");
+}
+
+// the level word next to the agent name: plain from 2 to 4, charged at 5
+function effortSegText(): string {
+  const word = effortName(effort).toLowerCase();
   if (effort !== HYPERCODE) return word;
   const phase = (Date.now() / 900) % 1;
   return Array.from(word)
@@ -652,44 +692,95 @@ function chatSettingsForSend(): Record<string, unknown> | null {
 }
 
 
-async function setAutoMode(on: boolean) {
+// a message that points at a path, with or without the @ (the composer drops it on confirm)
+function hasPath(text: string): boolean {
+  return /(^|\s)@?\S*\/\S*/.test(text) || /(^|\s)@\S/.test(text);
+}
+
+// /behave: how it acts (agent_mode) and how it replies (output_style) in one place, with the
+// same values the settings page uses. bare /behave opens the list; /behave <value> sets it directly.
+const MODE_OPTIONS: [string, string][] = [
+  ["default", "asks before changes"],
+  ["auto", "makes changes alone"],
+  ["accept-edits", "lets file edits through"],
+  ["plan", "changes nothing"],
+];
+const REPLY_STYLE_OPTIONS: [string, string][] = [
+  ["default", "plain answers"],
+  ["explanatory", "explains each change"],
+  ["concise", "leads with the result"],
+];
+
+async function applyAgentMode(v: string): Promise<void> {
   try {
-    await postConfig({ auto: on });
-    view.status.setAuto(on);
-    view.showToast(on ? "auto mode on: writes and commands run without asking" : "manual mode: asks before new tools and sites");
+    await postConfig({ agent_mode: v });
+    view.status.setAuto(v === "auto");
+    agentModeName = v === "default" ? "" : v;
+    view.showToast(
+      v === "auto" ? "auto mode on: writes and commands run without asking"
+      : v === "plan" ? "plan mode: reads and answers, changes nothing"
+      : v === "accept-edits" ? "accept-edits: file edits go through without asking"
+      : "manual mode: asks before new tools and sites",
+    );
   } catch {
-    view.showToast("could not change the permission mode");
+    view.showToast("could not change the mode");
   }
   tui.requestRender();
 }
-async function openPermissions() {
-  // the current state is the permission mode from the server, so plan and accept-edits do not show as manual
-  let on = false;
-  try { const c = await getConfig(); on = c.agent_mode ? c.agent_mode === "auto" : !!c.auto; } catch {}
-  openPicker({
-    tui, above: editor, title: "permission mode",
-    flat: true,
-    items: [
-      { value: "manual", label: "manual", description: `${on ? "" : "current · "}asks before new tools or visiting new sites` },
-      { value: "auto", label: "auto", description: `${on ? "current · " : ""}works on its own, stops only if something looks risky` },
-    ],
-    onClose: refocusEditor,
-    onPick: (item) => {
-      const want = item.value === "auto";
-      if (want === on) return;
-      if (!want) { void setAutoMode(false); return; }
+
+async function applyReplyStyle(v: string): Promise<void> {
+  try {
+    await postConfig({ output_style: v });
+    view.showToast(`reply style: ${v}`);
+  } catch {
+    view.showToast("could not change the reply style");
+  }
+  tui.requestRender();
+}
+
+async function openMode(arg = ""): Promise<void> {
+  let mode = "default";
+  let style = "default";
+  try {
+    const c = await getConfig();
+    mode = String(c.agent_mode || (c.auto ? "auto" : "default"));
+    style = String(c.output_style || "default");
+  } catch {}
+  // typed form: /behave plan · /behave concise · /behave reply concise
+  const words = arg.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length) {
+    const want = words[0] === "reply" || words[0] === "style" ? (words[1] ?? "") : words[0];
+    if (MODE_OPTIONS.some(([v]) => v === want)) { void applyAgentMode(want); return; }
+    if (REPLY_STYLE_OPTIONS.some(([v]) => v === want)) { void applyReplyStyle(want); return; }
+    view.showToast(`no mode called "${arg.trim()}" — try /behave for the list`);
+    return;
+  }
+  view.status.setMode("PICKER");
+  editor.setOverlay(new ModePanel({
+    mode: MODE_OPTIONS.map(([v, d]) => ({ value: v, label: v, description: d })),
+    style: REPLY_STYLE_OPTIONS.map(([v, d]) => ({ value: v, label: v, description: d })),
+    modeCurrent: mode,
+    styleCurrent: style,
+    onPick: ({ mode: picked, style: pickedStyle }) => {
+      editor.setOverlay(null);
+      refocusEditor();
+      if (pickedStyle !== style) void applyReplyStyle(pickedStyle);
+      if (picked === mode) return;
+      if (picked !== "auto") { void applyAgentMode(picked); return; }
       openPicker({
         tui, above: editor, title: "enable auto mode?",
         flat: true,
         items: [
           { value: "enable", label: "enable auto mode", description: "file writes and shell commands run without asking" },
-          { value: "keep", label: "keep manual" },
+          { value: "keep", label: `keep ${mode}` },
         ],
         onClose: refocusEditor,
-        onPick: (choice) => { if (choice.value === "enable") void setAutoMode(true); },
+        onPick: (choice) => { if (choice.value === "enable") void applyAgentMode("auto"); },
       });
     },
-  });
+    onClose: () => { editor.setOverlay(null); refocusEditor(); },
+  }));
+  redraw();
 }
 
 function notifyInit() {
@@ -975,8 +1066,9 @@ tui.addInputListener((raw) => {
   if (data === "\x19") { copyLastReply(); redraw(); }
   if (data === "\x1by" || data === "\x1bY") { copyLastCodeBlock(); redraw(); }
   if (data === "\x1bh" || data === "\x1bH") { openPromptHistory(); redraw(); }
-  if (!busy && (data === "\x1b[A" || data === "\x1bOA") && recallPrompt(-1)) return {};
-  if (!busy && (data === "\x1b[B" || data === "\x1bOB") && recallPrompt(1)) return {};
+  // arrow history only when nothing is behind the bar — a picker/menu owns up/down while open
+  if (!busy && !editor.overlayOpen && (data === "\x1b[A" || data === "\x1bOA") && recallPrompt(-1)) return {};
+  if (!busy && !editor.overlayOpen && (data === "\x1b[B" || data === "\x1bOB") && recallPrompt(1)) return {};
   if (data === "\x1bg" || data === "\x1bG") { openChanges(); redraw(); }
   if (data === "\x12") { showCtxOverlay(); redraw(); }
   return {};
@@ -1252,9 +1344,17 @@ async function applySnapshot(ev: ChatEvent): Promise<void> {
     syncHotTimer();
     view.status.setMode("BUSY");
     view.beginRun();
+    const since = Number((ev as { since?: number }).since || 0);
+    if (since > 0) view.runStatus.setStart(Math.round(since * 1000));
     if (live.length) view.addSystem("this reply was already going — picked it back up mid-way");
     for (const e of live) applyLiveEvent(e);
-  } else {
+  } else if (!liveLocal) {
+    // the snapshot says nothing is running: never leave an old line or busy flag behind
+    liveRemote = false;
+    busy = false;
+    chatBarBusy = false;
+    view.clearRun();
+    syncHotTimer();
     view.status.setMode("IDLE");
   }
   tui.requestRender();
@@ -1383,10 +1483,10 @@ async function startup(): Promise<void> {
 }
 
 async function openModels() {
-  if (busy) return view.showToast("wait for the reply to finish first");
+  const midRun = busy;
   view.status.setMode("PICKER");
   const h = openPicker({
-    tui, above: editor, title: "model",
+    tui, above: editor, title: midRun ? "model · next step" : "model",
     flat: true,
     currentValue: model ?? undefined,
     onClose: refocusEditor,
@@ -1404,7 +1504,7 @@ async function openModels() {
       const st = chatSettingsForSend();
       if (st && !incognito) postChatSettings(sid, st).then(() => refreshCtx()).catch(() => void refreshCtx());
       else void refreshCtx();
-      view.showToast(`model: ${modelLabel}`);
+      view.showToast(midRun ? `model: ${modelLabel} · next step` : `model: ${modelLabel}`);
       tui.requestRender();
     },
   });
@@ -1545,6 +1645,42 @@ function openEffortBolt(focus: "effort" | "bolt"): void {
   redraw();
 }
 
+async function openRewind(): Promise<void> {
+  if (busy) return view.showToast("wait for the reply to finish first");
+  view.status.setMode("PICKER");
+  const h = openPicker({
+    tui, above: editor, title: "rewind",
+    flat: true,
+    onClose: refocusEditor,
+    onPick: async (item) => {
+      try {
+        const res = await postRewind({ sid, action: "restore", i: Number(item.value) });
+        if (res.error) return view.showToast(String(res.error));
+        view.addSystem(`rewound to checkpoint #${item.value}: ${res.restored?.length ?? 0} restored, ${res.removed?.length ?? 0} removed`);
+      } catch (e) {
+        view.addSystem(fail("couldn't rewind", e));
+      }
+      tui.requestRender();
+    },
+  });
+  try {
+    const rows = (await listRewind(sid)).checkpoints ?? [];
+    if (!rows.length) { h.close(); return view.showToast("no checkpoints yet: one is saved before each turn"); }
+    h.setItems(rows.slice().reverse().map((c) => ({
+      value: String(c.i),
+      label: `#${c.i} ${new Date(c.t * 1000).toLocaleString()}`,
+      description: [
+        c.turns > 1 ? `${c.turns} turns` : "",
+        `${c.nchanged} changed`,
+        c.nadded ? `${c.nadded} added since` : "",
+        c.label,
+      ].filter(Boolean).join(" · "),
+    })));
+  } catch (e) {
+    h.fail(fail("couldn't load checkpoints", e));
+  }
+}
+
 async function openSessions() {
   if (busy) return view.showToast("wait for the reply to finish first");
   view.status.setMode("PICKER");
@@ -1646,14 +1782,15 @@ function runCommand(full: string): void {
       return;
     case "/stop": stopActiveRun(); return;
     case "/queue": void queueCommand(arg); return;
-    case "/approvals": void openPermissions(); return;
+    case "/behave": void openMode(arg); return;
+    case "/tpt": void touchpoint(arg); return;
     case "/progress": {
       const sub = arg.toLowerCase();
       if (!sub) {
         if (!planBar.get()) return view.showToast("no plan in this chat yet");
         planBar.toggle(); tui.requestRender(); return;
       }
-      if (sub === "next" || sub === "finish" || sub === "clear") { void planAction(sub as "next" | "finish" | "clear"); return; }
+      if (sub === "next" || sub === "skip" || sub === "finish" || sub === "clear") { void planAction(sub as "next" | "skip" | "finish" | "clear"); return; }
       if (sub === "edit") {
         const p = planBar.get();
         if (!p) return view.showToast("no plan in this chat yet");
@@ -1663,7 +1800,7 @@ function runCommand(full: string): void {
         view.showToast("edit the steps, one per line · enter saves · esc cancels");
         return;
       }
-      view.showToast("usage: /progress [next|finish|edit|clear]");
+      view.showToast("usage: /progress [next|skip|finish|edit|clear]");
       return;
     }
     case "/incognito":
@@ -1673,7 +1810,7 @@ function runCommand(full: string): void {
       clearSessionState();
       view.reset(); view.setSessModel(modelLabel); view.setEffort(effortName(effort));
       if (CFG.startScreen !== false) view.addBlock(ocGreeterBlock());
-      view.showToast("incognito chat: not listed or kept in prompt history");
+      view.showToast("incognito chat: not listed or kept in prompt history · agents can't see images here");
       liveLabel = "";
       attachLive(sid);
       view.status.ctxTokens = 0;
@@ -1766,6 +1903,7 @@ function runCommand(full: string): void {
     }
     case "/history": openPromptHistory(); return;
     case "/scroll": toggleNativeScroll(); return;
+    case "/rewind": void openRewind(); return;
     case "/settings": openSettings(); return;
     case "/help": view.addSystem(HELP); return;
     default: view.addSystem(`unknown command: ${cmd} (try /help)`);
@@ -1791,6 +1929,25 @@ async function* stoppable<T>(src: AsyncIterable<T>): AsyncGenerator<T> {
     void it.return?.(undefined as any)?.catch?.(() => {});
   }
 }
+// /tpt: let the agent use the desktop for a short, chosen time, in this chat only.
+// "/tpt <what you want>" turns the grant on (default scopes, 15 min) and sends that
+// text as the first message. while the grant is live the chat is locked to the vision model.
+// the server decides and keeps the grant; this just shows its answer and sends the task.
+const TP_COMMANDS = new Set(["on", "off", "stop", "status", "grant", "start"]);
+async function touchpoint(arg: string): Promise<void> {
+  const text = arg.trim();
+  const first = text.split(/\s+/)[0]?.toLowerCase() ?? "";
+  const task = text && !TP_COMMANDS.has(first) ? text : "";
+  try {
+    const r = await postTouchpoint(sid, task ? "on" : text);
+    view.addSystem(r.text);
+    if (task && r.text.startsWith("touchpoint on")) await editor.onSubmit(task);
+  } catch (e) {
+    view.addSystem(fail("couldn't reach the server for /tpt", e));
+  }
+  tui.requestRender();
+}
+
 function stopActiveRun(): void {
   if (!busy) { view.showToast("nothing running"); tui.requestRender(); return; }
   if (stopRequested) return;
@@ -1845,7 +2002,10 @@ editor.onSubmit = async (text: string) => {
   if (!incognito && msg && !msg.startsWith("/") && !retrying) pushPromptHistory(promptHistory, msg);
   retrying = false;
   historyPos = -1;
-  if (msg.startsWith("/")) { editor.setText(""); runCommand(msg); tui.requestRender(); return; }
+  const firstWord = msg.split(/\s+/)[0];
+  const isCustomCmd = msg.startsWith("/") && customCmds.some((c) => "/" + c.name === firstWord) &&
+    !SLASH.some((s) => "/" + s.label === firstWord);
+  if (msg.startsWith("/") && !isCustomCmd) { editor.setText(""); runCommand(msg); tui.requestRender(); return; }
   if (busy) {
     // a reply is going: park the message on the server's queue. ctrl+enter pulls it in.
     // with send-immediately (settings) it goes straight into the reply instead.
@@ -1859,6 +2019,9 @@ editor.onSubmit = async (text: string) => {
   }
   editor.setText("");
   if (msg) lastPrompt = msg;
+  // a finished plan from the last task is stale once a new prompt goes out: drop it so it
+  // does not sit at the top of the screen as if it still meant something
+  if (planBar.get()?.status === "done") { planBar.set(null); void postPlan(sid, "clear").catch(() => {}); }
 
   busy = true;
   refreshTitle();
@@ -1874,7 +2037,7 @@ editor.onSubmit = async (text: string) => {
 
   try {
     liveLocal = true;   // the bus echoes our own run too: the POST stream is the copy in the view
-    const sent = /(^|\s)@\S/.test(msg) ? `[working directory: ${process.cwd()}]\n\n${msg}` : msg;
+    const sent = hasPath(msg) ? `[working directory: ${process.cwd()}]\n\n${msg}` : msg;
     // pictures waiting to go: upload them first, so the server gets them with this message
     const runImages = pendingImages;
     pendingImages = [];
@@ -1965,6 +2128,7 @@ editor.onSubmit = async (text: string) => {
     refreshTitle();
     chatBarBusy = false;
     view.status.setMode(liveRemote ? "BUSY" : "IDLE");
+    if (!liveRemote) view.clearRun();
     syncHotTimer();
     stopRequested = false;
     usage.flush();

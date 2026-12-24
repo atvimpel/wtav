@@ -257,14 +257,10 @@ export class ToastManager {
     const t = String(text || "").replace(/\x1b\[[0-9;]*m/g, "").trim();
     if (!t) return;
     const item: ToastItem = { text: t.slice(0, 110), ms, at: Date.now() };
-    if (!now && this.current && Date.now() - this.current.at < this.current.ms) {
-      if (this.current.text === item.text || this.queue.some((q) => q.text === item.text)) return;
-      this.queue.push(item);
-      if (this.queue.length > 4) this.queue.shift();
-      this.onChange?.();
-      return;
-    }
-    if (now) this.queue.length = 0;
+    // a fresh toast takes the spot right away; nothing waits its turn, so the
+    // thing that just happened is never stuck behind an old message timing out
+    if (this.current && this.current.text === item.text && Date.now() - this.current.at < this.current.ms) return;
+    this.queue.length = 0;
     this.current = item;
     this.schedule();
     this.onChange?.();
@@ -272,7 +268,8 @@ export class ToastManager {
   line(width: number): string {
     this.advance();
     if (!this.current) return "";
-    return truncateToWidth(dim("  ✦ " + this.current.text), Math.max(0, width - 1));
+    // the rail branch leads the row, same as every other sibling line: no glyph of its own
+    return truncateToWidth(dim(this.current.text), Math.max(0, width - 1));
   }
   maybeToast(text: string): boolean {
     const t = String(text || "").replace(/\x1b\[[0-9;]*m/g, "").trim();

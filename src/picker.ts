@@ -4,7 +4,7 @@ import {
   type SelectItem,
   type TUI,
 } from "@earendil-works/pi-tui";
-import { menuTone, type Overlay } from "./composer.ts";
+import { menuTone, closeEdge, type Overlay } from "./composer.ts";
 import { titleLine, hintLine, cyan, dim } from "./style.ts";
 import { CFG, darkPalette, terminalInk } from "./theme.ts";
 import { RAIL, railRow } from "./layout.ts";
@@ -105,10 +105,10 @@ export class Picker implements Overlay {
     const out: string[] = [];
 
     // the picker is a section on the rail: its title opens it, the filter and rows hang off it
-    out.push(truncateToWidth(` ${RAIL.start} ${dim(this.title)}`, w));
-    if (this.filter) out.push(truncateToWidth(railRow(RAIL.line, cyan("/ ") + this.filter + cyan("▏")), w));
+    out.push(closeEdge(` ${RAIL.start} ${dim(this.title)}`, w));
+    if (this.filter) out.push(closeEdge(railRow(RAIL.line, cyan("/ ") + this.filter + cyan("▏")), w));
     const status = this.error ? red(this.error) : this.loading ? dim("loading, hang tight…") : !n ? dim("nothing matches, sorry") : "";
-    if (status) out.push(truncateToWidth(railRow(RAIL.line, " " + status), w));
+    if (status) out.push(closeEdge(railRow(RAIL.line, " " + status), w));
 
     const start = Math.max(0, Math.min(sel - Math.floor(ROWS / 2), n - ROWS));
     const end = Math.min(n, start + ROWS);
@@ -125,12 +125,12 @@ export class Picker implements Overlay {
       const current = this.currentValue && it.value === this.currentValue ? dim("   current") : "";
       const tagW = Math.max(0, w - 4 - labelW - 2 - visibleWidth(current));
       const tag = it.description ? "  " + dim(truncateToWidth(it.description, tagW)) : "";
-      out.push(truncateToWidth(railRow(RAIL.branch, `${glyph} ${label}${pad}${tag}${current}`), w));
+      out.push(closeEdge(railRow(RAIL.branch, `${glyph} ${label}${pad}${tag}${current}`), w));
     }
-    if (end < n) out.push(truncateToWidth(railRow(RAIL.line, dim(`⌄ ${n - end} more`)), w));
+    if (end < n) out.push(closeEdge(railRow(RAIL.line, dim(`⌄ ${n - end} more`)), w));
 
     const hint = this.filter ? ["↑↓ move", "enter pick", "esc back out"] : ["type to filter", "↑↓ move", "enter pick", "esc back out"];
-    out.push(truncateToWidth(railRow(RAIL.line, dim(hint.join(" · "))), w));
+    out.push(closeEdge(railRow(RAIL.line, dim(hint.join(" · "))), w));
     return out;
   }
 
@@ -141,16 +141,16 @@ export class Picker implements Overlay {
     const sel = n ? Math.min(this.index, n - 1) : 0;
     const out: string[] = [];
 
-    out.push(titleLine(this.title, n ? `${sel + 1}/${n}` : "", w));
+    out.push(closeEdge(titleLine(this.title, n ? `${sel + 1}/${n}` : "", w), w));
 
-    out.push(this.filter
+    out.push(closeEdge(this.filter
       ? truncateToWidth(cyan("/ ") + this.filter + cyan("▏"), w)
-      : dim("/ type to filter"));
+      : dim("/ type to filter"), w));
 
     const status = this.error ? red(this.error)
       : this.loading ? dim("loading, hang tight…")
       : !n ? dim("nothing matches, sorry") : "";
-    if (status) out.push(truncateToWidth(status, w));
+    if (status) out.push(closeEdge(truncateToWidth(status, w), w));
 
     const start = Math.max(0, Math.min(sel - Math.floor(ROWS / 2), n - ROWS));
     const end = Math.min(n, start + ROWS);
@@ -168,11 +168,11 @@ export class Picker implements Overlay {
       const pad = " ".repeat(Math.max(0, labelW - visibleWidth(labelText)));
       const descW = Math.max(0, w - 3 - labelW - 2);
       const desc = it.description ? dim(truncateToWidth(it.description, descW)) : "";
-      out.push(truncateToWidth(axis + " " + label + pad + (desc ? "  " + desc : ""), w));
+      out.push(closeEdge(axis + " " + label + pad + (desc ? "  " + desc : ""), w));
     }
-    if (n) out.push(dim(RAIL.line));
+    if (n) out.push(closeEdge(dim(RAIL.line), w));
 
-    out.push(hintLine(["↑↓ move", "enter pick", "esc back out"], w));
+    out.push(closeEdge(hintLine(["↑↓ move", "enter pick", "esc back out"], w), w));
     return out;
   }
 }

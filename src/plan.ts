@@ -2,12 +2,15 @@ import { truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { hintLine, cyan } from "./style.ts";
 import { darkPalette, terminalInk } from "./theme.ts";
 import { RAIL, RAIL_CHILD, node, railRow } from "./layout.ts";
+import { greyShimmer } from "./shimmer.ts";
 
 export interface PlanState {
   steps: string[];
   current: number;
   status: string;
   note: string;
+  // 1-based step numbers the user hopped over: kept in the list, struck through
+  skipped: number[];
 }
 
 export function normalizePlan(p: any): PlanState | null {
@@ -20,12 +23,14 @@ export function normalizePlan(p: any): PlanState | null {
     current: Number.parseInt(String(p.current ?? 0), 10) || 0,
     status: String(p.status ?? ""),
     note: String(p.note ?? ""),
+    skipped: Array.isArray(p.skipped) ? p.skipped.map((v: unknown) => Number(v)).filter((v: number) => v > 0) : [],
   };
 }
 
-function stepClass(plan: PlanState, i: number): "done" | "now" | "todo" {
+function stepClass(plan: PlanState, i: number): "done" | "now" | "todo" | "skipped" {
   const n = plan.steps.length;
   const l = plan.status === "done" ? n : clampCur(plan.current, n);
+  if (plan.skipped.includes(i + 1)) return "skipped";
   if (plan.status === "done" || i + 1 < l) return "done";
   if (i + 1 === l) return "now";
   return "todo";
@@ -44,7 +49,7 @@ const BASE = process.env.OC_URL || "http://127.0.0.1:8800";
 
 export async function postPlan(
   sid: string,
-  action: "next" | "finish" | "clear" | "edit",
+  action: "next" | "skip" | "finish" | "clear" | "edit",
   extra: { steps?: string[] } = {},
 ): Promise<{ plan: unknown }> {
   const r = await fetch(`${BASE}/api/plan`, {
@@ -59,6 +64,8 @@ export async function postPlan(
 export class PlanBar implements Component {
   private plan: PlanState | null = null;
   open = false;
+  // set by index.ts: is a reply running right now? the current step only shimmers while it is
+  isActive: () => boolean = () => false;
 
   set(p: unknown) {
     this.plan = normalizePlan(p);
@@ -79,27 +86,29 @@ export class PlanBar implements Component {
     const l = done ? n : clampCur(p.current, n);
 
     const now = done ? "all steps done, you legend" : blocked ? "stuck on something, hmm" : l ? p.steps[l - 1] : "not started yet";
+    const live = !done && !blocked && l > 0 && this.isActive();
+    const nowStyled = live ? greyShimmer(now) : bold2(now);
     const chev = cyan(this.open ? "▾" : "▸");
 
     // closed: one line on the rail, no bar: just where things stand
-    if (!this.open) return [truncateToWidth(railRow(RAIL.branch, `${chev} ${bold2(now)}  ${dim(`(${l}/${n})`)}`), width)];
+    if (!this.open) return [truncateToWidth(railRow(RAIL.branch, `${chev} ${nowStyled}  ${dim(`(${l}/${n})`)}`), width)];
 
     const dot = done ? green(RAIL.node) : blocked ? red(RAIL.node) : l ? cyan(RAIL.nodeNow) : dim(RAIL.nodeOpen);
     const label = done ? "progress complete" : blocked ? "progress blocked" : "progress";
-    const head = railRow(RAIL.branch, `${chev} ${dot} ${dim(label)}  ${bold2(now)}  ${dim(`${l}/${n}`)}`);
+    const head = railRow(RAIL.branch, `${chev} ${dot} ${dim(label)}  ${nowStyled}  ${dim(`${l}/${n}`)}`);
 
     const lines = [truncateToWidth(head, width)];
 
     // each step is a node on the rail: filled when done, current when it's in hand, hollow when upcoming
     p.steps.forEach((text, i) => {
       const cls = stepClass(p, i);
-      const glyph = cls === "done" ? green(node("done")) : cls === "now" ? cyan(node("now")) : dim(node("todo"));
-      const body = cls === "done" ? dim(text) : cls === "now" ? bold2(cyan(text)) : text;
+      const glyph = cls === "done" ? green(node("done")) : cls === "now" ? cyan(node("now")) : cls === "skipped" ? dim("⊘") : dim(node("todo"));
+      const body = cls === "done" ? dim(text) : cls === "skipped" ? dim(strike(text)) : cls === "now" ? (live ? greyShimmer(text) : bold2(cyan(text))) : text;
       const num = dim(String(i + 1).padStart(2) + ".");
       lines.push(truncateToWidth(`${RAIL_CHILD}${glyph} ${num} ${body}`, width));
     });
     if (p.note) lines.push(truncateToWidth(RAIL_CHILD + dim(p.note), width));
-    lines.push(truncateToWidth(railRow(RAIL.line, hintLine(["/progress next", "edit", "clear"], width)), width));
+    lines.push(truncateToWidth(railRow(RAIL.line, hintLine(["/progress next", "skip", "edit", "clear"], width)), width));
     return lines;
   }
 
@@ -109,3 +118,6 @@ export class PlanBar implements Component {
 function visibleLen(s: string): number {
   return s.replace(/\x1b\[[0-9;]*m/g, "").length;
 }
+
+// a skipped step stays readable but crossed out
+const strike = (s: string) => `\x1b[9m${s}\x1b[29m`;

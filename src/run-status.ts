@@ -1,11 +1,12 @@
 // live run status line, shown above composer during runs
 
 import type { Component } from "@earendil-works/pi-tui";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { toolVerb } from "./verbs.ts";
 import { ocTokFmt, animMs, animOn, darkPalette, terminalInk } from "./theme.ts";
 import { greyShimmer } from "./shimmer.ts";
 import { RAIL, railGap, railRow } from "./layout.ts";
+import { frameGrey } from "./style.ts";
 
 const ASCII = process.env.TERM === "dumb" || process.env.VIMPEL_ASCII === "1";
 // the rail growing and settling, same shapes as the rest of the timeline; ascii falls back to a plain spinner
@@ -15,6 +16,15 @@ const sgr = (open: number, close: number) => (s: string) => process.env.NO_COLOR
 const dim = sgr(2, 22);
 // the accent of the current colour scheme, read on each call
 const cyan = (s: string) => process.env.NO_COLOR ? s : terminalInk(darkPalette().accent)(s);
+
+// the resting rule above the composer while nothing is running: one plain rule all the way
+// across, so the composer always keeps its top edge (no fade, no short branch)
+function restingRule(width: number): string {
+  const span = Math.max(0, width - 4); // railRow adds " ├─ " (4 cells)
+  if (span < 4) return "";
+  // dashes to the corner: the top edge turns down into the composer's thin right edge
+  return frameGrey((ASCII ? "-" : "─").repeat(span - 1) + (ASCII ? "+" : "┐"));
+}
 
 export class RunStatusLine implements Component {
   private startTime = 0;
@@ -28,7 +38,22 @@ export class RunStatusLine implements Component {
     this.agent = name;
   }
 
-  start(verb = "Thinking") {
+  isRunning(): boolean {
+    return this.running;
+  }
+
+  // the server knows when the run started: line the clock up with it on a re-attach
+  setStart(ms: number) {
+    if (this.running && ms > 0) this.startTime = ms;
+  }
+
+  // keep: the run is already going (a queued message taking its turn, or a re-attach) - the
+  // clock and the token counts carry on instead of dropping back to zero
+  start(verb = "Thinking", keep = false) {
+    if (keep && this.running) {
+      this.verb = verb;
+      return;
+    }
     this.startTime = Date.now();
     this.verb = verb;
     this.tokIn = 0;
@@ -56,8 +81,11 @@ export class RunStatusLine implements Component {
   invalidate() {}
 
   render(width: number): string[] {
-    // idle: nothing drawn, so no stray rule sits above the composer
-    if (!this.running) return [];
+    // idle: the resting rule holds this slot; the run status takes it over the moment a run starts
+    if (!this.running) {
+      const rule = restingRule(width);
+      return rule ? [railGap(), truncateToWidth(railRow(RAIL.branch, rule), width)] : [];
+    }
 
     // animation off: the spinner holds its first frame
     const tick = animOn() ? Math.floor((Date.now() - this.startTime) / animMs(FRAME_MS)) : 0;
@@ -76,10 +104,12 @@ export class RunStatusLine implements Component {
     const label = this.agent ? `${this.agent} is ${this.verb.toLowerCase()}` : this.verb;
     const line = `${cyan(spinner)} ${greyShimmer(label + (ASCII ? "..." : "…"))} ${dim(`(${elapsedText}${tokensText} · esc to interrupt)`)}`;
 
-    // no rule: the status is a branch on the continuous rail, with the rail line carried above it
-    return [
-      railGap(),
-      truncateToWidth(railRow(RAIL.branch, line), width),
-    ];
+    // the top edge stays whole during a run too: the status sits on the rule, and the rule
+    // carries on past it to the corner, same grey as the resting rule, so the frame never breaks
+    const inner = Math.max(0, width - 1);
+    const head = truncateToWidth(railRow(RAIL.branch, line), inner);
+    const room = Math.max(0, inner - visibleWidth(head));
+    const fill = room > 1 ? ` ${frameGrey((ASCII ? "-" : "─").repeat(room - 1))}` : " ".repeat(room);
+    return [railGap(), head + fill + frameGrey(ASCII ? "+" : "┐")];
   }
 }

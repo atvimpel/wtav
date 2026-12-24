@@ -20,6 +20,7 @@ from backend import pyexec
 from backend import render as RN
 from backend import patcher as PA
 from backend import search as S
+from backend import touchpoint as TP
 from backend import workspace as W
 
 S_ = {"type": "string"}
@@ -241,7 +242,8 @@ TOOLS = [
        {"patch": S_}, True),
     T("run_shell", "Run a shell command. Also pass 'label': a plain 3-6 word line saying what the command is for (e.g. 'find the loop that skips a value'). The UI shows the label instead of the raw command.", {"command": S_, "label": S_}, True, opt=("label",)),
     T("run_python", "Run python in this chat's workspace folder — the workspace is the working directory, so relative paths land there and every file the script writes opens in the side panel. "
-       "Give the complete source in 'code' and, optionally, a 'filename' to save the script under a name (it is kept as a notebook cell and can be re-run later). "
+       "The source is piped straight into `python3 -` on stdin — no file is written to disk, so the workspace never fills with burner .py scripts. "
+       "Give the complete source in 'code' and, optionally, a 'filename' to name the script (it is kept as a notebook cell and can be re-run later). "
        "You can also pass 'commands' — shell commands to run right after the script, separated by newlines or as a JSON array — so ONE call can check many files and run many commands. "
        "Put everything the task needs in a single script instead of one call per file or per command. "
        "The result comes back as a readable report: one section per step with its exit code, how long it took and its output, then the files that changed. That report is your result — read it instead of guessing. "
@@ -307,6 +309,12 @@ TOOLS.extend([
     TS("desktop_key", "Press a key or key combination (e.g. 'Return', 'ctrl+c', 'super+v').", {"keys": _STR("Key name or combo, evdev-style.")}, ["keys"], w=True),
     TS("desktop_move_cursor", "Move the mouse cursor to screen coordinates without clicking.", {"x": _INT("X coordinate."), "y": _INT("Y coordinate.")}, ["x", "y"], w=True),
     TS("desktop_scroll", "Scroll at the current cursor position.", {"direction": _STR("'up' or 'down'."), "amount": _INT("Number of scroll clicks. Default 3.", 1, 50)}, ["direction"], w=True),
+])
+
+# --- Git tools ---
+TOOLS.extend([
+    TS("git", "Read-only git in the chat workspace (or a repo path). Subcommands: status, diff, log, show, blame, branch, tag, remote. Use it to see what branch you are on and what changed before editing.", {"subcommand": _STR("status, diff, log, show, blame, branch, tag or remote."), "args": _STR("Extra arguments, e.g. '--stat' or 'HEAD~3..HEAD'. No shell."), "path": _STR("Repo directory. Defaults to the workspace.")}, ["subcommand"]),
+    TS("git_write", "Write git in the chat workspace: add, commit, checkout, switch, restore, stash. Asks for approval like other write tools.", {"subcommand": _STR("add, commit, checkout, switch, restore or stash."), "args": _STR("Extra arguments, e.g. '. -m \"message\"'."), "path": _STR("Repo directory. Defaults to the workspace.")}, ["subcommand"], w=True),
 ])
 
 TOOLS.append(ASK_TOOL)
@@ -426,6 +434,11 @@ def execute_tool(name, args, d):
     handler = TOOL_HANDLERS.get(name)
     if not handler:
         return f"unknown tool: {name}"
+    if name in TP.ALL_TOOLS:
+        # desktop control: refused unless this chat holds a live /tpt grant for it
+        ok, why = TP.check(str(d.get("sid") or ""), name, args)
+        if not ok:
+            return f"error: {why}"
     if name in FILE_TOOLS:
         outside = _outside_workspace(name, args, d)
         if outside:
@@ -1899,13 +1912,18 @@ def nb_run_cell(cell, cells=None, timeout=60, d=None):
         if r.get("files"):
             parts.append("[files] " + ", ".join(str(x) for x in r["files"][:50]))
         return "\n".join(parts)[-8000:]
-    # node/bash: run from a temp file inside the workspace, through the same
+    # node/bash: run from a temp file outside the workspace, through the same
     # process-group runner as bash, so stop/timeout/sandbox all apply and
     # partial output survives a timeout.
     exe = shutil.which(NB_CMD[lang][0])
     if not exe:
         return "error: %s is not installed" % NB_CMD[lang][0]
-    fd, path = _mkstemp_in(ws)
+    try:
+        run_dir = C.scratch_for(os.path.basename(os.path.normpath(ws)))
+        os.makedirs(run_dir, exist_ok=True)
+    except OSError:
+        run_dir = ws
+    fd, path = _mkstemp_in(run_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(src)
@@ -2911,6 +2929,53 @@ def _desktop_scroll(args, d):
 @register_handler("ask_user")
 def _ask_user(args, d):
     return "error: the questionnaire is shown by the chat loop; it cannot run as a tool"
+
+
+GIT_READ = ("status", "diff", "log", "show", "blame", "branch", "tag", "remote")
+GIT_WRITE = ("add", "commit", "checkout", "switch", "restore", "stash")
+
+
+def _git_exec(args, d, allowed):
+    import shlex
+    sub = _str_arg(args, "subcommand", "", 32).strip().lower()
+    if sub not in allowed:
+        return f"error: subcommand must be one of: {', '.join(allowed)}"
+    extra = _str_arg(args, "args", "", 4000).strip()
+    try:
+        argv = shlex.split(extra) if extra else []
+    except ValueError as e:
+        return f"error: could not parse args: {e}"
+    cwd = C.ensure_workspace(_sid(d)) if _sid(d) and not _str_arg(args, "path", "", 512) else os.path.expanduser("~")
+    path = _str_arg(args, "path", "", 512).strip()
+    if path:
+        cwd = os.path.abspath(os.path.expanduser(path))
+        if not os.path.isdir(cwd):
+            return f"error: no such directory: {cwd}"
+    if argv and argv[0] in ("-c", "--git-dir", "--work-tree", "--exec-path"):
+        return "error: that git flag is not allowed here"
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat", GIT_OPTIONAL_LOCKS="0")
+    try:
+        r = subprocess.run(["git", "-C", cwd, sub, *argv], capture_output=True, text=True,
+                           timeout=60, env=env)
+    except FileNotFoundError:
+        return "error: git is not installed on this machine"
+    except subprocess.TimeoutExpired:
+        return f"error: git {sub} timed out after 60s"
+    out = (r.stdout or "") + (("\n" + r.stderr) if (r.stderr or "").strip() else "")
+    out = out.strip() or "(no output)"
+    if len(out) > 20000:
+        out = out[:20000] + "\n… truncated"
+    return ("" if r.returncode == 0 else f"exit {r.returncode}\n") + out
+
+
+@register_handler("git")
+def _git_read(args, d):
+    return _git_exec(args, d, GIT_READ)
+
+
+@register_handler("git_write")
+def _git_write(args, d):
+    return _git_exec(args, d, GIT_WRITE)
 
 
 def run_tool(name, args, d):

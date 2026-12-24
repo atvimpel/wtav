@@ -281,6 +281,12 @@ def ws_library_dir(sid):
     return os.path.join(chat_dir(sid), "library")
 
 
+def scratch_for(sid):
+    """Throwaway folder for burner scripts the model runs. Lives in the data dir, never
+    inside the chat's workspace or an agent's folder, so it can't pile up there."""
+    return os.path.join(DATA, "runs", sid or "default")
+
+
 _ENSURED_WS = set()
 def ensure_workspace(sid):
     """Create the workspace folder and its sub-folders; return its path.

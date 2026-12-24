@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlparse
 
 from backend import config as C
+from backend import touchpoint as TP
 from backend import workspace as W
 from backend.status import SET_STATUS_TOOL
 
@@ -318,6 +319,16 @@ _TOOLS_TTL = 60.0
 _TOOLS_LOCK = threading.Lock()
 
 
+def _hide_desktop(tools):
+    """Drop desktop tools this chat holds no touchpoint grant for.
+
+    The cache is shared between chats, so this runs on every call. With no
+    chat id set, every desktop tool is hidden (fail closed)."""
+    sid = getattr(_TL, "tp_sid", None)
+    keep = TP.allowed_tools(sid) if sid else set()
+    return [t for t in tools if t.get("name") not in TP.ALL_TOOLS or t.get("name") in keep]
+
+
 def _tools():
     """Tools offered to the model: the chat's live tools plus set_status.
 
@@ -332,7 +343,7 @@ def _tools():
         with _TOOLS_LOCK:
             ent = _TOOLS_CACHE["by_tier"].get(tier)
             if ent is not None and now - ent[0] < _TOOLS_TTL:
-                return copy.deepcopy(ent[1])
+                return _hide_desktop(copy.deepcopy(ent[1]))
     from backend import tools as T
     live = []
     seen = set()
@@ -349,11 +360,11 @@ def _tools():
         live.append(_with_call_title(clean))
     if allow is not None:
         live = [t for t in live if t["name"] in allow]
-        return copy.deepcopy(live)
+        return _hide_desktop(copy.deepcopy(live))
     val = live + [copy.deepcopy(SET_STATUS_TOOL)]
     with _TOOLS_LOCK:
         _TOOLS_CACHE["by_tier"][tier] = (now, val)
-    return copy.deepcopy(val)
+    return _hide_desktop(copy.deepcopy(val))
 
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -603,6 +614,16 @@ class Stopped(Exception):
     """The model call was stopped by the user pressing stop."""
 
 
+class Woken(Exception):
+    """A message was injected into the running reply (ctrl+enter): stop streaming now and
+    let the next step read it. Carries the text produced so far."""
+
+    def __init__(self, text="", calls=None):
+        super().__init__("woken by an injected message")
+        self.text = text or ""
+        self.calls = calls or []
+
+
 class Interrupted(Exception):
     """The provider's stream broke while the reply was still coming.
 
@@ -659,6 +680,11 @@ def sse(url, body, h, state=None):
                 ev_stop = getattr(_TL, "stop_event", None)
                 if ev_stop is not None and ev_stop.is_set():
                     raise Stopped("stopped by user")
+                ev_wake = getattr(_TL, "wake_event", None)
+                if ev_wake is not None and ev_wake.is_set():
+                    # a message was pushed into this reply: cut the answer here (partial text kept)
+                    st = state or {}
+                    raise Woken(text=st.get("text", ""), calls=[])
                 if _sock is not None:
                     try:
                         _buffered = bool(r.fp is not None and r.fp.peek(1))
@@ -730,7 +756,7 @@ def sse(url, body, h, state=None):
                         yield ev
                 # event:/id:/retry: lines carry nothing the adapters need
             continue
-        except (Stopped, Interrupted, GeneratorExit):
+        except (Stopped, Woken, Interrupted, GeneratorExit):
             raise
         except Exception as e:
             if started:
@@ -778,7 +804,10 @@ def _img_parts(msgs, be):
             mime = _IMG_MIME.get(ext)
             if not mime:
                 continue
-            b64 = W.attachment_b64(x.get("sid") or "", a["id"], ext)
+            # the chat id can sit on the message, on the attachment (how att_blocks writes it),
+            # or on _TL for messages saved before any of that existed
+            sid = x.get("sid") or a.get("sid") or getattr(_TL, "sid", "") or ""
+            b64 = W.attachment_b64(sid, a["id"], ext)
             if not b64:
                 continue
             if be == "anthropic":

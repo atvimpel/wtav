@@ -31,10 +31,15 @@ vimpel/
 │   ├── render.py      # rendering helpers
 │   ├── pyexec.py      # python execution for the model
 │   ├── desktop.py     # desktop control (click/type/key need approval)
+│   ├── touchpoint.py  # /tpt: per-chat desktop grants, the model lock, the audit log
 │   ├── screen.py      # screenshots, also the fallback for desktop.py
 │   ├── agents.py      # agents
 │   ├── status.py      # status
-│   └── timing.py      # timing
+│   ├── timing.py      # timing
+│   ├── checkpoints.py # workspace snapshots for /rewind
+│   ├── commands.py    # custom slash commands from <data>/commands/*.md
+│   ├── hooks.py       # lifecycle hooks from <data>/hooks/<event>/
+│   └── cli.py         # headless mode: vimpel -p "prompt"
 ├── install.sh         # installer for ~/.local
 ├── package.json       # frontend dependencies & scripts
 └── tsconfig.json      # typescript config for src/
@@ -70,6 +75,7 @@ vimpel server logs
 | `npm run dev:tui` | run the tui for development |
 | `python backend/server.py [--port 8800] [--selftest]` | run the server directly |
 | `bunx tsc --noEmit` | typecheck the frontend |
+| `vimpel -p "prompt"` | headless run, no tui (`--json`, `--yolo`, `--sid`, `--cwd`, `--mode`) |
 
 ## slash commands
 
@@ -83,7 +89,7 @@ type `/` in the composer to open the menu. here is every listed command:
 | `/history` | pick an old prompt, tweak it, send it again |
 | `/find <text>` | hunt for text in this chat |
 | `/again` | say the last thing again |
-| `/stop` | hit the brakes on this reply (press and hold esc, see below) |
+| `/stop` | hit the brakes on this reply (press and hold esc, see below). also ends a `/tpt` grant |
 | `/queue` | see or clear what's waiting its turn |
 | `/aside` | quick side question, won't clutter this chat |
 | `/shell <command>` | run a shell command here, show the output |
@@ -95,7 +101,11 @@ type `/` in the composer to open the menu. here is every listed command:
 | `/depth` | tool detail for this chat: hide, show or expand |
 | `/thinking` | show or hide the reasoning |
 | `/progress` | the plan: next, finish, edit, clear |
-| `/approvals` | ask before each tool runs, or just let it rip |
+| `/behave` | how it acts — `default` · `auto` · `accept-edits` · `plan` — and how it replies — `default` · `explanatory` · `concise`. bare `/behave` opens the list |
+| `/tpt <task>` | let it use your desktop for that task: turns on desktop control for 15 min, locks this chat to the vision model, and sends the task. see [computer use](#computer-use) |
+| `/tpt on [minutes] [observe\|navigate\|input]` | turn desktop control on with a time limit and the scopes you pick, without sending a task |
+| `/tpt off` | end desktop control and release the model lock |
+| `/tpt` | show whether desktop control is on, and how long is left |
 | `/output` | expand or squish tool output |
 | `/scroll` | switch between terminal scrolling and the app's own viewport |
 | `/copy` | grab the last code block |
@@ -110,6 +120,54 @@ type `/` in the composer to open the menu. here is every listed command:
 | `/quit` | bye for now, vimpel out |
 
 `/reset-insights 5h` clears only the last five hours of entries and leaves older ones alone. that resets the five-hour meter and leaves the week meter as it was.
+
+## custom slash commands
+
+every markdown file in `<data>/commands/` becomes a slash command. optional front matter gives it a description; `$ARGUMENTS` in the body is replaced by whatever was typed after the command name.
+
+```markdown
+---
+description: review the current diff
+---
+look at the diff and list the problems, worst first. $ARGUMENTS
+```
+
+drop that at `~/.vimpel/commands/review.md` and `/review the auth bit` sends the prompt. `.md`, `.txt` and `.prompt` all work; names are lowercase `[a-z0-9_-]`, up to 32 chars. `GET /api/commands` lists them.
+
+## hooks
+
+an executable script in `<data>/hooks/<event>/` runs on that event. the payload arrives as JSON on stdin, the event and chat id are in the environment, and cwd is the chat's workspace. ten second timeout, best-effort: a broken hook can block its own tool call but never crashes the agent.
+
+| event | when | what it can do |
+|-------|------|----------------|
+| `turn_start` | before a reply is generated | log, or warm something up |
+| `pre_tool` | before a tool runs | exit 2 blocks the call; stdout is the reason the model sees |
+| `post_tool` | after a tool ran | stdout is appended to the tool result |
+| `turn_end` | after a reply finished | log, notify, cleanup |
+
+```sh
+mkdir -p ~/.vimpel/hooks/pre_tool
+cat > ~/.vimpel/hooks/pre_tool/no-rm.sh <<'EOF'
+#!/bin/sh
+grep -q '"rm -rf' && { echo "don't rm -rf, ask the user"; exit 2; }
+EOF
+chmod +x ~/.vimpel/hooks/pre_tool/no-rm.sh
+```
+
+## rewind
+
+a snapshot of the workspace is taken before each turn, content-addressed under `<workspace>/.checkpoints/blobs` so an unchanged file is never copied twice. `/rewind` picks one and puts the files back: changed files are rewritten, files added since are removed. the last 30 snapshots are kept per chat, and `attachments/`, `library/` and `session.json` stay out of it.
+
+## permission rules
+
+the per-session "always allow" list answers the approval question for one chat. for rules that hold everywhere, put glob patterns in `<data>/features.json`:
+
+```json
+{"permissions": {"allow": ["read_file", "run_python:*", "write_file:/home/mari/vimpel/**"],
+                 "deny":  ["bash:*rm -rf*", "mcp_*", "write_file:/etc/**"]}}
+```
+
+a rule is `tool` or `tool:target` and either half may be a glob, matched against the tool name and the same pattern the approval prompt shows (`run_python:print(1)`, `write_file:/path`). `allow` skips the question; `deny` blocks the call outright — no prompt, no remembering it — and the model just gets back the rule that stopped it. `GET`/`POST /api/permissions` reads and writes the lists.
 
 ## development
 
@@ -160,6 +218,7 @@ the mock server has the same endpoints and sse event shapes as the real one (`ec
 - keep esc held (key repeat has to register at least 3 presses over about 450 ms) and the response stops
 - a single tap does nothing destructive
 - the hold time is tunable with `ESC_HOLD_MS`
+- stopping also ends any live `/tpt` grant, so desktop control and the model lock go with it
 
 ### toasts
 
@@ -181,13 +240,44 @@ the toast area takes zero rows when nothing is showing, so nothing shifts when o
 
 ## computer use
 
-vimpel can look at your desktop and act on it: take screenshots, click, type, and press keys in your desktop apps.
+vimpel can look at your desktop and act on it: take screenshots, click, type, and press keys in your desktop apps. it's off until you turn it on in a chat with `/tpt`. nothing is on by default, and each chat has its own grant.
 
 > ⚠ **it can see what's on your screen.** when computer use is on, the model can take screenshots of your desktop, which includes every open window: messages, documents, and anything else visible, such as passwords or private chats. only turn it on when you're comfortable with that, and close sensitive windows before asking it to do anything.
 
+### turning it on: `/tpt`
+
+- `/tpt <what you want>` turns it on for 15 minutes with the observe and navigate scopes, then sends your text as the first message. the chat is locked to the vision model while it's on
+- `/tpt on [minutes] [observe|navigate|input]` turns it on without sending anything. the time is 1–60 minutes, and anything over 60 is capped at 60
+- the scopes:
+  - `observe`: look at the desktop (state and screenshots)
+  - `navigate`: focus windows, open apps, place the chat window, move the cursor and scroll
+  - `input`: click, type and press keys. asked for by name, since it's the only scope that acts in your apps
+- `/tpt off` ends it. so do the timer running out, stopping the reply, and a restart of the server, which clears all grants
+- `/tpt` on its own shows what's on and how long is left
+
+### what it won't do
+
+- **every click, type, key press and app launch asks first.** auto mode doesn't skip these, and "always allow" isn't saved for them
+- **focus lock.** an input action is refused if the focused window has changed since you were asked about it
+- **block list.** no screenshots and no input while a password manager (keepassxc, bitwarden, 1password, seahorse) or an auth prompt is focused
+- **terminals.** typing into a terminal is off, since that's shell access by another name. set `TP_TERMINAL_INPUT=1` to allow it. clicks are still allowed
+- **rate limit.** at most 20 input actions a minute per chat
+- **no focused window, no action.** if vimpel can't read the focused window, input and screenshots are refused
+
+### what it logs
+
+every decision goes to `touchpoint.log` in your data folder: grants, allows, denials, and revokes. typed text is logged as a character count only, never the text itself. the log stays on your machine.
+
+### the vision model
+
+- while a `/tpt` grant is live, the chat is locked to `nim-nemotron-vl` (NVIDIA Nemotron 3.5 Super VL). the model you picked in `/model` is ignored until the grant ends, and its saved setting is left alone
+- that model has to be in your `models` list in `config.json` with `"id": "nim-nemotron-vl"`. without it, the reply fails with "The selected chat model could not be resolved"
+- screenshots go to the model as images, so the model has to accept image input. a text-only model can't use computer use
+
+### where screenshots go
+
 - screenshots come from `backend/screen.py`, which is also the fallback when `desktop.py` can't do a step on its own
 - click, type, and key actions go through `backend/desktop.py` and always ask for approval before they run
-- **it needs a vision model.** screenshots go to the model as images, so the model you pick has to accept image input. a text-only model can't use computer use.
 - **screenshots go to your model provider.** they're sent to whichever provider the active model belongs to (openai, anthropic, gemini, or an openai-compatible url you set). they aren't processed locally. whether a provider uses that data for model training depends on that provider's data policy and your account settings with them, and it can differ between providers and plans. check the policy for each provider whose key you use before turning computer use on. if the url points at a server you run yourself, the screenshots stay on your own machines.
 
 > ⚠ **real alpha, hyprland only.** right now computer use expects hyprland. on other window managers or desktops it will likely misbehave or do nothing. expect rough edges, and try it somewhere harmless first.
@@ -217,6 +307,7 @@ all persistent data lives in `$VIMPEL_DATA_DIR`, else `$PCCHAT_DATA`, else `~/.p
 ├── config.json            # user settings
 ├── projects.json          # project notes
 ├── usage.json             # token/usage tracking
+├── touchpoint.log         # desktop control audit log (/tpt)
 └── prefs.json             # ui preferences
 ```
 
@@ -289,7 +380,8 @@ each entry defines a model you can pick in the ui. max 50 entries.
     { "alias": "gpt-4o", "backend": "openai", "model": "gpt-4o", "url": "https://api.openai.com/v1", "key_env": "OPENAI_API_KEY", "ctx": 128000 },
     { "alias": "claude sonnet 4", "backend": "anthropic", "model": "claude-sonnet-4-20250514", "key_env": "ANTHROPIC_API_KEY", "ctx": 200000 },
     { "alias": "gemini 2.5 flash", "backend": "gemini", "model": "gemini-2.5-flash", "key_env": "GEMINI_API_KEY", "ctx": 1000000 },
-    { "alias": "local llama", "backend": "openai", "model": "llama-3.1-8b", "url": "http://localhost:11434/v1", "ctx": 128000 }
+    { "alias": "local llama", "backend": "openai", "model": "llama-3.1-8b", "url": "http://localhost:11434/v1", "ctx": 128000 },
+    { "id": "nim-nemotron-vl", "alias": "NVIDIA Nemotron 3.5 Super VL 120B A12B", "backend": "openai", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b", "url": "https://integrate.api.nvidia.com/v1", "key_env": "NVIDIA_API_KEY", "ctx": 128000 }
   ],
   "alias": "gpt-4o"
 }
@@ -315,6 +407,7 @@ the `models` array in config.json wins when it's there.
 - `VIMPEL_DATA_DIR`: data folder (default `~/.pcchat`; old `PCCHAT_*` names still work)
 - `OC_URL`: backend url for the tui (default http://127.0.0.1:8800)
 - `ESC_HOLD_MS`: how long esc has to be held before the response stops
+- `TP_TERMINAL_INPUT`: set to `1` to let `/tpt` type into terminals (off by default)
 - installed to `~/.local/share/vimpel/`
 
 ## screenshots

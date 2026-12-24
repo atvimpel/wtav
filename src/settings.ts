@@ -25,7 +25,7 @@ export const GROUPS = ["Model & reasoning", "Permissions & safety", "Appearance"
 // the items on the bar under the composer, in the order the menu lists them
 const STATUS_ITEMS: [string, string][] = [
   ["model", "Model"], ["mode", "Agent mode"], ["agent", "Agent name"], ["thinking", "Thinking"],
-  ["bolt", "Speed (bolt)"], ["clock", "Clock"], ["done", "Last reply result"], ["incognito", "Incognito"],
+  ["bolt", "Speed (bolt)"], ["clock", "Clock"], ["done", "Last reply result"], ["incognito", "Incognito (no images)"],
 ];
 
 // rows for the panel. `server` is the last /api/config reply (null until it arrives); `patch` sends a change to it
@@ -85,7 +85,7 @@ export function settingsRows(server: ServerCfg | null, patch: (p: Record<string,
     tui("toolCalls", "Tool calls", "how tool calls show in new chats: hide, show, or expand · /depth changes this chat", "Behaviour", ["hide", "show", "expand"]),
     tui("keepFailedTools", "Keep failed tools", "a failed tool call stays visible even when tool calls are hidden", "Behaviour"),
     srv("verbosity", "Verbosity", "how much the model explains in a reply", "Behaviour", "verbosity", ["high", "medium", "low"]),
-    // "Reply style" so it is not confused with /output, which expands or squishes tool output
+    // "Reply style" so it is not confused with /output, which expands or collapses the tool cards
     srv("outputStyle", "Reply style", "default · explanatory explains each change · concise leads with the result", "Behaviour",
         "output_style", ["default", "explanatory", "concise"]),
     srv("personality", "Personality", "the tone of replies", "Behaviour", "personality", ["pragmatic", "friendly", "direct"]),

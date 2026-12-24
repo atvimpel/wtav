@@ -164,6 +164,8 @@ export const newSid = () => crypto.randomUUID();
 export interface ServerConfig {
   thinking_level?: number | null;
   auto?: boolean;
+  agent_mode?: string;
+  output_style?: string;
   [k: string]: unknown;
 }
 
@@ -171,11 +173,32 @@ export const getConfig = () => getJson<ServerConfig>("/api/config");
 export const getContext = (sid: string) =>
   getJson<{ tokens?: number; window?: number }>(`/api/context/${encodeURIComponent(sid)}`);
 
-export const postConfig = (patch: { thinking_level?: number; auto?: boolean }) =>
+export const postConfig = (patch: Record<string, unknown>) =>
   postJson<unknown>("/api/config", patch);
 
 export const postChatSettings = (sid: string, settings: Record<string, unknown>) =>
   postJson<unknown>("/api/chat-settings", { sid, settings });
+
+// ---- rewind: workspace checkpoints, one saved before each turn ----
+export interface RewindRow {
+  i: number;
+  t: number;
+  label: string;
+  turns: number;
+  files: number;
+  changed: string[];
+  nchanged: number;
+  added: string[];
+  nadded: number;
+}
+export const listRewind = (sid: string) =>
+  getJson<{ checkpoints: RewindRow[] }>(`/api/rewind?sid=${encodeURIComponent(sid)}`);
+export const postRewind = (body: { sid: string; action: "restore" | "clear"; i?: number }) =>
+  postJson<{ error?: string; restored?: string[]; removed?: string[]; checkpoints?: RewindRow[] }>("/api/rewind", body);
+
+// ---- custom slach commands from <data>/commands/*.md ----
+export interface CustomCommand { name: string; description: string; body: string }
+export const listCommands = () => getJson<CustomCommand[]>("/api/commands");
 
 // ---- message queue: a message sent while a reply is going waits its turn ----
 export interface QueueRow {
@@ -208,6 +231,10 @@ export const clearQueue = async (sid: string): Promise<void> => {
 // ---- stop: tell the server to end the reply, then wait until it has ----
 export const postStop = (sid: string) =>
   postJson<{ stopping: boolean }>("/api/stop", { sid });
+
+// ---- touchpoint: /tpt on|off|status. the server decides and holds the grant ----
+export const postTouchpoint = (sid: string, arg: string) =>
+  postJson<{ text: string }>("/api/touchpoint", { sid, arg });
 
 export async function waitForStop(sid: string, timeoutMs = 15000): Promise<boolean> {
   const end = Date.now() + timeoutMs;

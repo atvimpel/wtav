@@ -2,7 +2,7 @@ import {
   truncateToWidth,
   type SelectItem,
 } from "@earendil-works/pi-tui";
-import type { Overlay } from "./composer.ts";
+import { closeEdge, type Overlay } from "./composer.ts";
 import { cyan, bold, dim } from "./style.ts";
 import { RAIL } from "./layout.ts";
 import { animClock, animMs, hotStops, chargedStops } from "./theme.ts";
@@ -321,16 +321,16 @@ export class EffortSlider implements Overlay {
       cells.push(`${glyph} ${text}${saved}`);
     });
     if (narrow) {
-      for (const c of cells) out.push(truncateToWidth(` ${RAIL.line}  ${c}`, width));
+      for (const c of cells) out.push(closeEdge(` ${RAIL.line}  ${c}`, width));
     } else {
-      out.push(truncateToWidth(` ${RAIL.line}  ${cells.join("   ")}`, width));
+      out.push(closeEdge(` ${RAIL.line}  ${cells.join("   ")}`, width));
     }
-    out.push(truncateToWidth(` ${RAIL.line}  ${dim(this.subs[this.level] ?? "")}`, width));
+    out.push(closeEdge(` ${RAIL.line}  ${dim(this.subs[this.level] ?? "")}`, width));
     // narrow: up/down move the highlight, so the hold is on down
     const key = narrow ? "↓" : "→";
     const hold = this.holdProgress(Date.now());
-    if (hold > 0) out.push(truncateToWidth(` ${RAIL.line}  ${this.holdBar(hold, key)}`, width));
-    else if (this.holdHint()) out.push(truncateToWidth(` ${RAIL.line}  ${cyan(`hold ${key} for hypercode, go on...`)}`, width));
+    if (hold > 0) out.push(closeEdge(` ${RAIL.line}  ${this.holdBar(hold, key)}`, width));
+    else if (this.holdHint()) out.push(closeEdge(` ${RAIL.line}  ${cyan(`hold ${key} for hypercode, go on...`)}`, width));
     return out;
   }
 
@@ -338,15 +338,15 @@ export class EffortSlider implements Overlay {
     if (width < WIDE_MIN_W) return this.renderList(width);
     const level = this.level;
     const out: string[] = [];
-    out.push(truncateToWidth(` ${RAIL.start} ${dim("effort")}`, width));
-    out.push(truncateToWidth(this.levelAbove(), width));
-    out.push(truncateToWidth(this.ruleRow(), width));
-    out.push(truncateToWidth(this.labelRow(), width));
-    out.push(truncateToWidth(` ${RAIL.line}  ${dim(this.subs[level] ?? "")}`, width));
+    out.push(closeEdge(` ${RAIL.start} ${dim("effort")}`, width));
+    out.push(closeEdge(this.levelAbove(), width));
+    out.push(closeEdge(this.ruleRow(), width));
+    out.push(closeEdge(this.labelRow(), width));
+    out.push(closeEdge(` ${RAIL.line}  ${dim(this.subs[level] ?? "")}`, width));
     const hold = this.holdProgress(Date.now());
-    if (hold > 0) out.push(truncateToWidth(` ${RAIL.line}  ${this.holdBar(hold)}`, width));
-    else if (this.holdHint()) out.push(truncateToWidth(` ${RAIL.line}  ${cyan("hold → for hypercode, go on...")}`, width));
-    out.push(truncateToWidth(` ${RAIL.last} ${dim("←→ nudge · enter lock it in · esc nevermind")}`, width));
+    if (hold > 0) out.push(closeEdge(` ${RAIL.line}  ${this.holdBar(hold)}`, width));
+    else if (this.holdHint()) out.push(closeEdge(` ${RAIL.line}  ${cyan("hold → for hypercode, go on...")}`, width));
+    out.push(closeEdge(` ${RAIL.last} ${dim("←→ nudge · enter lock it in · esc nevermind")}`, width));
     return out;
   }
 
@@ -360,16 +360,16 @@ export class EffortSlider implements Overlay {
   // narrow terminals: a stock list, one row per level, with a tick on the saved level
   private renderList(width: number): string[] {
     const out: string[] = [];
-    out.push(truncateToWidth(` ${RAIL.start} ${dim(`effort  ${this.level + 1}/${this.count}`)}`, width));
+    out.push(closeEdge(` ${RAIL.start} ${dim(`effort  ${this.level + 1}/${this.count}`)}`, width));
     this.labels.forEach((name, i) => {
       const sel = i === this.level;
       const lead = sel ? cyan(RAIL.node + "─") : dim(RAIL.branch);
       const glyph = sel ? cyan(RAIL.nodeNow) : dim(RAIL.nodeOpen);
       const tick = i === this.official ? cyan(" ✓") : "";
-      out.push(truncateToWidth(` ${lead} ${glyph} ${this.styleLabel(name, i)}${tick}`, width));
+      out.push(closeEdge(` ${lead} ${glyph} ${this.styleLabel(name, i)}${tick}`, width));
     });
-    out.push(truncateToWidth(` ${RAIL.line}  ${dim(this.subs[this.level] ?? "")}`, width));
-    out.push(truncateToWidth(` ${RAIL.last} ${dim("←→ nudge · enter lock it in · esc nevermind")}`, width));
+    out.push(closeEdge(` ${RAIL.line}  ${dim(this.subs[this.level] ?? "")}`, width));
+    out.push(closeEdge(` ${RAIL.last} ${dim("←→ nudge · enter lock it in · esc nevermind")}`, width));
     return out;
   }
 
@@ -516,14 +516,14 @@ export class EffortBoltPanel implements Overlay {
     const narrow = width < NARROW_W;
     const out: string[] = [];
     const effortOn = this.focus === "effort";
-    out.push(truncateToWidth(` ${RAIL.start} ${bold(cyan("tuning"))}`, width));
-    out.push(truncateToWidth(` ${RAIL.line}`, width));
-    out.push(truncateToWidth(` ${RAIL.start} ${this.heading("thinking", effortOn)}`, width));
+    out.push(closeEdge(` ${RAIL.start} ${bold(cyan("tuning"))}`, width));
+    out.push(closeEdge(` ${RAIL.line}`, width));
+    out.push(closeEdge(` ${RAIL.start} ${this.heading("thinking", effortOn)}`, width));
     out.push(...this.slider.rowLines(width, effortOn));
 
     const boltOn = this.focus === "bolt";
-    out.push(truncateToWidth(` ${RAIL.line}`, width));
-    out.push(truncateToWidth(` ${RAIL.start} ${this.heading("speed", boltOn)}`, width));
+    out.push(closeEdge(` ${RAIL.line}`, width));
+    out.push(closeEdge(` ${RAIL.start} ${this.heading("speed", boltOn)}`, width));
     const items = this.bolt.map((it, i) => {
       const sel = i === this.boltIndex;
       const glyph = sel ? cyan(RAIL.nodeNow) : dim(RAIL.nodeOpen);
@@ -532,21 +532,119 @@ export class EffortBoltPanel implements Overlay {
       return `${glyph} ${name}${saved}`;
     });
     if (narrow) {
-      for (const c of items) out.push(truncateToWidth(` ${RAIL.line}  ${c}`, width));
+      for (const c of items) out.push(closeEdge(` ${RAIL.line}  ${c}`, width));
     } else {
-      out.push(truncateToWidth(` ${RAIL.line}  ${items.join("   ")}`, width));
+      out.push(closeEdge(` ${RAIL.line}  ${items.join("   ")}`, width));
     }
     const desc = this.bolt[this.boltIndex]?.description ?? "";
-    if (desc) out.push(truncateToWidth(` ${RAIL.line}  ${dim(desc)}`, width));
+    if (desc) out.push(closeEdge(` ${RAIL.line}  ${dim(desc)}`, width));
 
     const hint = narrow
       ? "↑↓ move · tab switch menu · enter lock it in · esc nevermind"
       : "←→ nudge · ↑↓ switch menu · enter lock it in · esc nevermind";
-    out.push(truncateToWidth(` ${RAIL.last} ${dim(hint)}`, width));
+    out.push(closeEdge(` ${RAIL.last} ${dim(hint)}`, width));
     return out;
   }
 
   private heading(label: string, on: boolean): string {
     return on ? bold(cyan(label)) : dim(label);
+  }
+}
+
+export interface ModePick {
+  mode: string;
+  style: string;
+}
+
+// /behave in the shape of the tuning panel: one rail, a block per setting.
+// wide: ←→ nudge inside one block, ↑↓ switch blocks. small screens: ↑↓ move, tab switches.
+// enter commits both, esc drops the whole thing.
+export class ModePanel implements Overlay {
+  private width = 80;
+  private focus: "mode" | "style";
+  private saved: { mode: number; style: number };
+  private index: { mode: number; style: number };
+  private menus: Record<"mode" | "style", { title: string; items: SelectItem[] }>;
+
+  onPick?: (r: ModePick) => void;
+  onClose?: () => void;
+
+  constructor(opts: {
+    mode: SelectItem[];
+    style: SelectItem[];
+    modeCurrent: string;
+    styleCurrent: string;
+    focus?: "mode" | "style";
+    onPick: (r: ModePick) => void;
+    onClose: () => void;
+  }) {
+    this.menus = {
+      mode: { title: "acting", items: opts.mode },
+      style: { title: "reply", items: opts.style },
+    };
+    const at = (items: SelectItem[], v: string) => Math.max(0, items.findIndex((it) => it.value === v));
+    this.saved = { mode: at(opts.mode, opts.modeCurrent), style: at(opts.style, opts.styleCurrent) };
+    this.index = { ...this.saved };
+    this.focus = opts.focus ?? "mode";
+    this.onPick = opts.onPick;
+    this.onClose = opts.onClose;
+  }
+
+  private move(menu: "mode" | "style", d: number): void {
+    const n = this.menus[menu].items.length;
+    if (!n) return;
+    this.index[menu] = Math.max(0, Math.min(n - 1, this.index[menu] + d));
+  }
+
+  handleInput(data: string) {
+    if (data === "\x1b") { this.onClose?.(); return; }
+    if (data === "\r" || data === "\n") {
+      this.onPick?.({
+        mode: String(this.menus.mode.items[this.index.mode]?.value ?? ""),
+        style: String(this.menus.style.items[this.index.style]?.value ?? ""),
+      });
+      return;
+    }
+    if (data === "\t") { this.focus = this.focus === "mode" ? "style" : "mode"; return; }
+    const up = data === "\x1b[A" || data === "k";
+    const down = data === "\x1b[B" || data === "j";
+    if (up || down) {
+      if (this.width < NARROW_W) this.move(this.focus, up ? -1 : 1);
+      else this.focus = this.focus === "mode" ? "style" : "mode";
+      return;
+    }
+    if (data === "\x1b[D" || data === "h") this.move(this.focus, -1);
+    else if (data === "\x1b[C" || data === "l") this.move(this.focus, 1);
+  }
+
+  render(width: number): string[] {
+    this.width = width;
+    const narrow = width < NARROW_W;
+    const out: string[] = [];
+    out.push(closeEdge(` ${RAIL.start} ${bold(cyan("behave"))}`, width));
+    out.push(closeEdge(` ${RAIL.line}`, width));
+    for (const menu of ["mode", "style"] as const) {
+      const on = this.focus === menu;
+      const { title, items } = this.menus[menu];
+      out.push(closeEdge(` ${RAIL.start} ${on ? bold(cyan(title)) : dim(title)}`, width));
+      const rows = items.map((it, i) => {
+        const sel = i === this.index[menu];
+        const glyph = sel ? cyan(RAIL.nodeNow) : dim(RAIL.nodeOpen);
+        const name = String(it.label ?? it.value);
+        const text = sel && on ? bold(cyan(name)) : sel ? cyan(name) : dim(name);
+        const saved = i === this.saved[menu] ? dim(" (current)") : "";
+        return `${glyph} ${text}${saved}`;
+      });
+      if (narrow) for (const r of rows) out.push(closeEdge(` ${RAIL.line}  ${r}`, width));
+      else out.push(closeEdge(` ${RAIL.line}  ${rows.join("   ")}`, width));
+      const desc = items[this.index[menu]]?.description ?? "";
+      if (desc) out.push(closeEdge(` ${RAIL.line}  ${dim(desc)}`, width));
+      if (menu === "mode") out.push(closeEdge(` ${RAIL.line}`, width));
+    }
+    const hint = narrow
+      ? "↑↓ move · tab switch menu · enter lock it in · esc nevermind"
+      : "←→ nudge · ↑↓ switch menu · enter lock it in · esc nevermind";
+    out.push(closeEdge(` ${RAIL.last} ${dim(hint)}`, width));
+    return out;
   }
 }
