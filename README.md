@@ -16,9 +16,14 @@
 
 ```
 vimpel/
-├── src/
-│   ├── index.ts       # the tui: composer, chat bar/chips, toasts, key handling
-│   └── layout.ts      # the one set of rail glyphs (rail(), railRow(), ...)
+├── src/               # the tui, one file per job
+│   ├── index.ts       # key handling, commands, boot, the glue
+│   ├── chat.ts        # the transcript: messages, tool cards, reasoning
+│   ├── composer.ts    # the input box and its suggestions
+│   ├── picker.ts      # every picker (models, agents, sessions, ...)
+│   ├── client.ts      # rest + sse to the backend
+│   ├── layout.ts      # the one set of rail glyphs (rail(), railRow(), ...)
+│   └── ...            # settings, permissions, plan, receipts, stats, theme, ...
 ├── backend/           # python chat server, stdlib only
 │   ├── server.py      # http server and request handling
 │   ├── tools.py       # tool registry the model can call
@@ -29,13 +34,13 @@ vimpel/
 │   ├── pdf.py         # pdf extraction
 │   ├── patcher.py     # applying patches
 │   ├── render.py      # rendering helpers
-│   ├── pyexec.py      # python execution for the model
+│   ├── pyexec.py      # python + shell steps for the model (source goes in on stdin)
 │   ├── desktop.py     # desktop control (click/type/key need approval)
 │   ├── touchpoint.py  # /tpt: per-chat desktop grants, the model lock, the audit log
 │   ├── screen.py      # screenshots, also the fallback for desktop.py
-│   ├── agents.py      # agents
-│   ├── status.py      # status
-│   ├── timing.py      # timing
+│   ├── agents.py      # agents: ~/agents/<name>, the .soul folder, bindings
+│   ├── status.py      # the live "what is it doing" line for a reply
+│   ├── timing.py      # per-reply timing to the server's terminal
 │   ├── checkpoints.py # workspace snapshots for /rewind
 │   ├── commands.py    # custom slash commands from <data>/commands/*.md
 │   ├── hooks.py       # lifecycle hooks from <data>/hooks/<event>/
@@ -70,7 +75,7 @@ vimpel server logs
 | `./install.sh --prefix DIR` | install somewhere other than `~/.local/share/vimpel` |
 | `vimpel` | open the terminal ui (same as `wtav`) |
 | `vimpel server start\|stop\|restart\|status\|logs` | manage the backend service |
-| `npm run install:frontend` | install frontend dependencies |
+| `bun install` | install frontend dependencies |
 | `npm run dev:server` | run the python backend for development |
 | `npm run dev:tui` | run the tui for development |
 | `python backend/server.py [--port 8800] [--selftest]` | run the server directly |
@@ -94,7 +99,7 @@ type `/` in the composer to open the menu. here is every listed command:
 | `/aside` | quick side question, won't clutter this chat |
 | `/shell <command>` | run a shell command here, show the output |
 | `/image` | attach a picture: `/image <path>`, `/image drop <n>`, `/image clear` |
-| `/model` | pick who answers next |
+| `/model` | pick who answers next. works mid-reply too: the pick lands on the model's next step |
 | `/agent` | start a chat with an agent: `/agent <name>`, `/agent add <name>`, `/agent default <name>` |
 | `/tuning` | how hard it thinks, and how fast it goes (`off\|low\|medium\|high\|hypercode\|0-4`) |
 | `/settings` | the on/off bits: what shows, and how |
@@ -107,6 +112,7 @@ type `/` in the composer to open the menu. here is every listed command:
 | `/tpt off` | end desktop control and release the model lock |
 | `/tpt` | show whether desktop control is on, and how long is left |
 | `/output` | expand or squish tool output |
+| `/rewind` | put the workspace back to how it was before a turn. see [rewind](#rewind) |
 | `/scroll` | switch between terminal scrolling and the app's own viewport |
 | `/copy` | grab the last code block |
 | `/copy-reply` | grab the last reply |
@@ -121,6 +127,25 @@ type `/` in the composer to open the menu. here is every listed command:
 
 `/reset-insights 5h` clears only the last five hours of entries and leaves older ones alone. that resets the five-hour meter and leaves the week meter as it was.
 
+## agents
+
+an agent is a folder in `~/agents/<name>/`. that folder is the workspace the chats bound to it work in, and `.soul/` is how it acts:
+
+```
+~/agents/<name>/
+├── .soul/
+│   ├── identity.md     # who it is
+│   ├── personality.md  # how it talks
+│   └── user.md         # who it's talking to
+├── .sessions/<sid>/    # one folder per chat bound to this agent
+└── ...                 # files the chat writes land here too
+```
+
+- the `.soul/*.md` files are read in name order and replace the free-form `system` text from `config.json`. 24 KB together, 12 KB each, the rest is cut. the harness rules (tools, safety, the script runner) are still added, so a soul changes how it acts, not what it may touch
+- `/agent <name>` starts a chat with that agent, `/agent` alone opens the picker, `/agent add <name>` makes the folder with a starter soul, `/agent default <name>` picks the one new chats start on
+- which chat belongs to which agent lives in `<data>/agent_bindings.json`, and the default agent in `<data>/default_agent`
+- `AGENTS_ROOT` moves all of it (default `~/agents`), `AGENT_DEFAULT` overrides the default agent
+
 ## custom slash commands
 
 every markdown file in `<data>/commands/` becomes a slash command. optional front matter gives it a description; `$ARGUMENTS` in the body is replaced by whatever was typed after the command name.
@@ -132,7 +157,7 @@ description: review the current diff
 look at the diff and list the problems, worst first. $ARGUMENTS
 ```
 
-drop that at `~/.vimpel/commands/review.md` and `/review the auth bit` sends the prompt. `.md`, `.txt` and `.prompt` all work; names are lowercase `[a-z0-9_-]`, up to 32 chars. `GET /api/commands` lists them.
+drop that at `~/.pcchat/commands/review.md` and `/review the auth bit` sends the prompt. `.md`, `.txt` and `.prompt` all work; names are lowercase `[a-z0-9_-]`, up to 32 chars. `GET /api/commands` lists them.
 
 ## hooks
 
@@ -146,17 +171,25 @@ an executable script in `<data>/hooks/<event>/` runs on that event. the payload 
 | `turn_end` | after a reply finished | log, notify, cleanup |
 
 ```sh
-mkdir -p ~/.vimpel/hooks/pre_tool
-cat > ~/.vimpel/hooks/pre_tool/no-rm.sh <<'EOF'
+mkdir -p ~/.pcchat/hooks/pre_tool
+cat > ~/.pcchat/hooks/pre_tool/no-rm.sh <<'EOF'
 #!/bin/sh
 grep -q '"rm -rf' && { echo "don't rm -rf, ask the user"; exit 2; }
 EOF
-chmod +x ~/.vimpel/hooks/pre_tool/no-rm.sh
+chmod +x ~/.pcchat/hooks/pre_tool/no-rm.sh
 ```
 
 ## rewind
 
-a snapshot of the workspace is taken before each turn, content-addressed under `<workspace>/.checkpoints/blobs` so an unchanged file is never copied twice. `/rewind` picks one and puts the files back: changed files are rewritten, files added since are removed. the last 30 snapshots are kept per chat, and `attachments/`, `library/` and `session.json` stay out of it.
+a snapshot of the workspace is taken before each turn, content-addressed under `<workspace>/.checkpoints/blobs` so an unchanged file is never copied twice. `/rewind` picks one and puts the files back: changed files are rewritten, files added since are removed. the last 30 snapshots are kept per chat, and `attachments/`, `library/`, `artifacts/` and `session.json` stay out of it.
+
+## running python
+
+`run_python` feeds the source to `python3 -` on stdin. no file is written, so an agent's folder never fills up with throwaway `.py` scraps.
+
+- cwd is the chat's workspace, so relative paths read and write there
+- a `filename` only names the notebook cell and the step in the ui
+- a script that uses `__file__` is the one exception: it gets a real file in `<data>/runs/<workspace-name>/`, and that file is removed right after the run
 
 ## permission rules
 
@@ -173,7 +206,7 @@ a rule is `tool` or `tool:target` and either half may be a glob, matched against
 
 ```bash
 # install frontend dependencies
-npm run install:frontend
+bun install
 
 # run backend server
 npm run dev:server
@@ -184,16 +217,10 @@ npm run dev:tui
 
 ### tests
 
-a mock backend lets the tui run without the real server:
-
 ```bash
-python3 mock-server.py            # serves on 8899
-python3 run-tests.py              # runs every scenario against a server of its own
-python3 run-tests.py pickers      # one scenario
-node --import tsx --test tests/fixes.test.ts   # unit tests
+python3 backend/server.py --selftest   # the server's own checks
+bunx tsc --noEmit                      # typecheck the tui
 ```
-
-the mock server has the same endpoints and sse event shapes as the real one (`echo`, `start`, `delta`, `calls`, `tool`, `usage`, `title`, `final`, `plan`, `approve`, `turn_end`). `drive.py` runs the tui in a real pty and records what it wrote, and `render.mjs` replays that through a terminal emulator so the test can check what the screen showed.
 
 ## uninstall
 
@@ -217,8 +244,12 @@ the mock server has the same endpoints and sse event shapes as the real one (`ec
 - first esc press shows a **"hold esc to stop"** hint
 - keep esc held (key repeat has to register at least 3 presses over about 450 ms) and the response stops
 - a single tap does nothing destructive
-- the hold time is tunable with `ESC_HOLD_MS`
+- the hold time is the `ESC_HOLD_MS` constant in `src/index.ts`
 - stopping also ends any live `/tpt` grant, so desktop control and the model lock go with it
+
+### switching model mid-reply
+
+`/model` while a reply is running doesn't stop it. the picker title reads `model · next step`, the pick is pushed to the server, and the next step of the reply (the next model call) goes to the new model — same transcript, same context. a toast says `model: X · next step` so you know it landed. picking an agent still waits for the reply to finish, since that starts a new chat.
 
 ### toasts
 
@@ -286,32 +317,38 @@ every decision goes to `touchpoint.log` in your data folder: grants, allows, den
 
 - python 3.10+
 - node.js 18+
-- npm
+- npm, bun (frontend deps) and rsync
 
 ## data folder
 
 all persistent data lives in `$VIMPEL_DATA_DIR`, else `$PCCHAT_DATA`, else `~/.pcchat/`. the launcher sets the first one to `~/.local/state/vimpel/`, and a pre-rename `~/.pcchat` folder gets moved over there once (see `config.py`):
 
 ```
+~/agents/<name>/           # the agents: workspace + .soul. see [agents](#agents)
 ~/.pcchat/                 # or ~/.local/state/vimpel/ when launched via vimpel
-├── workspaces/            # one folder per chat session
-│   ├── <session_id>/
-│   │   ├── session.json   # transcript, notebook cells, chat metadata
-│   │   ├── attachments/   # uploads for this chat
-│   │   ├── library/       # files this chat saved to the library
-│   │   └── <other files>  # anything a script wrote here
-│   └── _shared/
-│       └── library/       # library files shared by every chat
+├── agent_bindings.json    # which chat belongs to which agent
+├── default_agent          # the agent new chats start with
+├── workspaces/            # chats with no agent yet
+│   └── <session_id>/
+│       ├── session.json   # transcript, notebook cells, chat metadata
+│       ├── attachments/   # uploads for this chat
+│       ├── library/       # files this chat saved to the library
+│       └── <other files>  # what the chat worked on
+├── runs/                  # throwaway scratch for __file__ scripts, one folder per workspace
+├── commands/              # custom slash commands (*.md)
+├── hooks/<event>/         # lifecycle hooks
+├── features.json          # permission rules
 ├── knowledge.sqlite3      # local knowledge base
 ├── memory/                # durable memories (markdown files)
 ├── config.json            # user settings
 ├── projects.json          # project notes
 ├── usage.json             # token/usage tracking
+├── settings.json          # ui settings from /settings
 ├── touchpoint.log         # desktop control audit log (/tpt)
 └── prefs.json             # ui preferences
 ```
 
-on a brand new computer, `~/.pcchat/` gets created on first run with the workspace structure above. the server starts, the tui connects, and your first chat gets its own folder under `workspaces/<session_id>/`.
+on a brand new computer, `~/.pcchat/` and `~/agents/default/` get created on first run. the server starts, the tui connects, and your first chat works in `~/agents/default/` with its conversation folder at `~/agents/default/.sessions/<session_id>/`. a chat that never picked an agent keeps its folder under `workspaces/<session_id>/`.
 
 ## config.json
 
@@ -406,7 +443,12 @@ the `models` array in config.json wins when it's there.
 - `VIMPEL_HOST`: bind address (default 127.0.0.1; set `0.0.0.0` to reach the server from other machines)
 - `VIMPEL_DATA_DIR`: data folder (default `~/.pcchat`; old `PCCHAT_*` names still work)
 - `OC_URL`: backend url for the tui (default http://127.0.0.1:8800)
-- `ESC_HOLD_MS`: how long esc has to be held before the response stops
+- `VIMPEL_URL`: backend url for `vimpel -p` (the cli side)
+- `VIMPEL_ORIGINS`: comma-separated extra origins allowed to talk to the api
+- `AGENTS_ROOT`: where the agent folders live (default `~/agents`)
+- `AGENT_DEFAULT`: the agent new chats start with, beats `<data>/default_agent`
+- `NTFY_URL`: ntfy topic url; a push goes out when a reply finishes
+- `FETCH_BACKEND`: `auto`, `playwright` or `plain` — how `fetch_page` renders a page
 - `TP_TERMINAL_INPUT`: set to `1` to let `/tpt` type into terminals (off by default)
 - installed to `~/.local/share/vimpel/`
 
